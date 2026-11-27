@@ -26,7 +26,9 @@ export function createCallHandlers(
   activeGroupCalls: GroupCallsMap,
   broadcastToAll: (message: any) => void,
   callConversationMap?: Map<string, number>,
-  activeOneOnOneCalls?: OneOnOneCallsMap
+  activeOneOnOneCalls?: OneOnOneCallsMap,
+  // Leaves a group call through the group call room (same rules as leave_group_call)
+  leaveGroupCall?: (userId: number, callId: string) => Promise<void>
 ) {
   // Track calls that have been resolved (answered/rejected/ended) to prevent
   // the 30s timeout from overriding an already-processed call (#7 Call Decline State Sync)
@@ -335,7 +337,10 @@ export function createCallHandlers(
         }
       }
 
-      if (foundCallId) {
+      if (foundCallId && leaveGroupCall) {
+        // The web client hangs up a group call with end_call: same as leave_group_call
+        await leaveGroupCall(ws.userId, foundCallId);
+      } else if (foundCallId) {
         // Remove user from group call participants
         activeGroupCalls.get(foundCallId)!.delete(ws.userId);
         const remainingParticipants = activeGroupCalls.get(foundCallId)!.size;

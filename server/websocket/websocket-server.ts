@@ -10,7 +10,7 @@ import { createAuthHandler } from './handlers/auth.handler';
 import { createTypingHandler } from './handlers/typing.handler';
 import { createCallHandlers } from './handlers/call.handler';
 import { createWebRTCHandlers } from './handlers/webrtc.handler';
-import { createGroupCallHandlers } from './handlers/group-call.handler';
+import { createGroupCallHandlers, getActiveCallForConversation } from './handlers/group-call.handler';
 import { createGroupWebRTCHandlers } from './handlers/group-webrtc.handler';
 
 const HEARTBEAT_INTERVAL = 30000; // 30 seconds
@@ -43,9 +43,22 @@ export function setupWebSocketServer(httpServer: Server | HttpsServer, storage: 
   const handleAuth = createAuthHandler(storage, clients, activeSessions, broadcastToAll);
   const handleTyping = createTypingHandler(broadcastToConversation);
 
-  const callHandlers = createCallHandlers(storage, clients, activeGroupCalls, broadcastToAll, callConversationMap, activeOneOnOneCalls);
-  const webrtcHandlers = createWebRTCHandlers(storage, clients, activeOneOnOneCalls);
   const groupCallHandlers = createGroupCallHandlers(storage, clients, activeGroupCalls, callConversationMap);
+  const callHandlers = createCallHandlers(
+    storage,
+    clients,
+    activeGroupCalls,
+    broadcastToAll,
+    callConversationMap,
+    activeOneOnOneCalls,
+    async (userId, callId) => {
+      await groupCallHandlers.handleLeaveGroupCall(
+        { userId } as AuthenticatedWebSocket,
+        { payload: { callId } }
+      );
+    }
+  );
+  const webrtcHandlers = createWebRTCHandlers(storage, clients, activeOneOnOneCalls);
   const groupWebRTCHandlers = createGroupWebRTCHandlers(storage, clients, activeGroupCalls);
 
   // ─── Server startup: reset all users to offline (no longer needed as status is dynamic) ───
@@ -77,6 +90,7 @@ export function setupWebSocketServer(httpServer: Server | HttpsServer, storage: 
 
   wss.on('close', () => {
     clearInterval(heartbeatInterval);
+    groupCallHandlers.stop();
   });
 
   // WebSocket connection handler
@@ -279,26 +293,14 @@ export function setupWebSocketServer(httpServer: Server | HttpsServer, storage: 
               }
             }
 
-            // Group calls: remove the user; end the call if empty, else notify remaining participants.
+            // Group calls: delegate to handleLeaveGroupCall so everyone_left and status updates apply consistently.
             for (const [callId, participants] of Array.from(activeGroupCalls.entries())) {
               if (participants.has(goneUserId)) {
-                participants.delete(goneUserId);
-                const remaining = Array.from(participants);
-                if (remaining.length === 0) {
-                  const convId = callConversationMap.get(callId);
-                  activeGroupCalls.delete(callId);
-                  callConversationMap.delete(callId);
-                  try { await storage.updateCallStatus(callId, 'ended'); } catch (e) { /* best effort */ }
-                  broadcastToAll({ type: 'group_call_ended', payload: { callId, groupId: convId ?? null } });
-                  console.log(`[WebSocket] Group call ${callId} ended (last participant ${goneUserId} disconnected)`);
-                } else {
-                  const leftMsg = JSON.stringify({ type: 'participant_left', payload: { callId, userId: goneUserId, participants: remaining } });
-                  remaining.forEach((pid) => {
-                    const pc = clients.get(pid);
-                    if (pc) pc.forEach((c) => { if (c.readyState === WebSocket.OPEN) c.send(leftMsg); });
-                  });
-                  console.log(`[WebSocket] Removed disconnected user ${goneUserId} from group call ${callId}, ${remaining.length} remain`);
-                }
+                await groupCallHandlers.handleLeaveGroupCall(
+                  { userId: goneUserId } as AuthenticatedWebSocket,
+                  { payload: { callId } }
+                );
+                console.log(`[WebSocket] Removed disconnected user ${goneUserId} from group call ${callId}`);
               }
             }
           } catch (error) {
@@ -311,12 +313,26 @@ export function setupWebSocketServer(httpServer: Server | HttpsServer, storage: 
     });
   });
 
+  function getActiveGroupCall(conversationId: number): {
+    callId: string;
+    participants: number[];
+    callType: 'audio' | 'video';
+  } | null {
+    const local = getActiveCallForConversation(activeGroupCalls, callConversationMap, conversationId);
+    if (!local) return null;
+    return {
+      ...local,
+      callType: groupCallHandlers.getCallType(local.callId) ?? 'audio',
+    };
+  }
+
   // Return utilities that may be needed elsewhere
   return {
     wss,
     clients,
     activeGroupCalls,
     callConversationMap,
+    getActiveGroupCall,
     sendToUser,
     broadcastToConversation,
     broadcastGroupUpdate,

@@ -51,7 +51,6 @@ import { WebRTCController } from "./controllers/webrtc.controller";
 import { createWebRTCRoutes } from "./routes/webrtc.routes";
 import { FCMController } from "./controllers/fcm.controller";
 import { setupWebSocketServer } from "./websocket/websocket-server";
-import { getActiveCallForConversation } from "./websocket/handlers/group-call.handler";
 import { notificationService } from "./services/notification.service";
 import gotifyRoutes from "./routes/gotify.routes";
 import userGotifyRoutes from "./routes/user-gotify.routes";
@@ -155,7 +154,7 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
   // every wss:// upgrade was destroyed and all call signaling was dead over HTTPS.
 
   // Setup WebSocket server with modular handlers
-  const { clients, activeGroupCalls, callConversationMap, sendToUser, broadcastToConversation, broadcastGroupUpdate, broadcastToAll } = setupWebSocketServer(httpServer, storage);
+  const { clients, sendToUser, broadcastToConversation, broadcastGroupUpdate, broadcastToAll, getActiveGroupCall } = setupWebSocketServer(httpServer, storage);
 
   // Set clients provider in users service for dynamic status management
   usersService.setClientsProvider(() => clients);
@@ -185,7 +184,7 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
     if (isNaN(conversationId)) {
       return res.status(400).json({ error: 'Invalid conversation ID' });
     }
-    const activeCall = getActiveCallForConversation(activeGroupCalls, callConversationMap, conversationId);
+    const activeCall = getActiveGroupCall(conversationId);
     if (activeCall) {
       return res.json(activeCall);
     }
