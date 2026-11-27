@@ -3,7 +3,7 @@ import { createServer, type Server } from "http";
 import { type Server as HttpsServer } from "https";
 import { storage } from "./storage";
 import { cmsStorage } from "./storage-cms";
-import { setupAuth, isAuthenticated, inMemoryUsers, inMemoryConversations, inMemoryConversationMembers, nextConversationId, inMemoryMessages, inMemoryConversationMessages, nextMessageId, AuthRequest } from "./auth";
+import { setupAuth, isAuthenticated, inMemoryUsers, inMemoryConversations, inMemoryConversationMembers, nextConversationId, inMemoryMessages, inMemoryConversationMessages, nextMessageId, AuthRequest, revokeUserSessions } from "./auth";
 import {
   WebSocketMessage,
   insertMessageSchema,
@@ -42,7 +42,7 @@ import { createAdminRoutes } from "./routes/admin.routes";
 import { LapsitService } from "./services/lapsit.service";
 import { LapsitController } from "./controllers/lapsit.controller";
 import { createLapsitRoutes } from "./routes/lapsit.routes";
-import { createIsAdminMiddleware } from "./middleware/admin.middleware";
+import { createIsAdminMiddleware, createIsSuperAdminMiddleware } from "./middleware/admin.middleware";
 import { GroupsService } from "./services/groups.service";
 import { GroupsController } from "./controllers/groups.controller";
 import { createGroupsRoutes } from "./routes/groups.routes";
@@ -50,11 +50,19 @@ import { WebRTCService } from "./services/webrtc.service";
 import { WebRTCController } from "./controllers/webrtc.controller";
 import { createWebRTCRoutes } from "./routes/webrtc.routes";
 import { FCMController } from "./controllers/fcm.controller";
-import { setupWebSocketServer } from "./websocket/websocket-server";
-import { getActiveCallForConversation } from "./websocket/handlers/group-call.handler";
+import { setupWebSocketServer, type WebSocketServerHooks } from "./websocket/websocket-server";
 import { notificationService } from "./services/notification.service";
 import gotifyRoutes from "./routes/gotify.routes";
 import userGotifyRoutes from "./routes/user-gotify.routes";
+import { MessageStatusService } from "./services/message-status.service";
+import { loadFederationConfig } from "./federation/config";
+import { federationStorage } from "./federation/federation.storage";
+import { FederationService, type RealtimeBridge } from "./federation/federation.service";
+import { createClientRoutes, createFederationAdminRoutes, createPairingRoutes, createPeerRoutes } from "./federation/federation.routes";
+import { PairingService } from "./federation/pairing";
+import { IntroductionService } from "./federation/introduction";
+import { FEDERATION_API_PREFIX } from "./federation/types";
+import { networkSim } from "./federation/network-sim";
 
 
 
@@ -69,6 +77,26 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
     next();
   });
 
+  // Site-to-site federation. The realtime bridge is attached once the WebSocket server exists.
+  let realtime: RealtimeBridge | null = null;
+  const messageStatus = new MessageStatusService(federationStorage, {
+    sendToUser: (userId, message) => realtime?.sendToUser(userId, message) ?? false,
+    isUserConnected: (userId) => !!realtime?.getClients().get(userId)?.size,
+  });
+  const federation = new FederationService(loadFederationConfig(), federationStorage, storage, messageStatus);
+  const pairing = new PairingService(federation);
+  // Sites reached through another site connect directly on their own (federation/introduction.ts)
+  const introductions = new IntroductionService(federation, pairing);
+
+  // Peer API is mounted before the session middleware: peers authenticate by signature, and a
+  // heartbeat every few seconds must not create a session each time. Pairing comes first: a site
+  // that asks to pair has no shared secret yet.
+  if (federation.enabled) {
+    if (networkSim.enabled) app.use(FEDERATION_API_PREFIX, networkSim.middleware());
+    app.use(`${FEDERATION_API_PREFIX}/pair`, createPairingRoutes(pairing));
+    app.use(FEDERATION_API_PREFIX, createPeerRoutes(federation));
+  }
+
   // Auth middleware
   await setupAuth(app);
 
@@ -77,11 +105,12 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
   const authController = new AuthController(authService);
 
   const usersService = new UsersService(storage);
+  usersService.setRemotePresenceProvider((user) => federation.getRemotePresence(user));
   // Note: broadcastToAll will be available later in the file
   const usersController = new UsersController(usersService);
 
-  const conversationsService = new ConversationsService(storage);
-  const conversationsController = new ConversationsController(conversationsService);
+  const conversationsService = new ConversationsService(storage, federation);
+  const conversationsController = new ConversationsController(conversationsService, federation, messageStatus);
 
   const messagesService = new MessagesService(storage);
   // Note: messagesController will be initialized after WebSocket setup to get broadcastToConversation
@@ -96,6 +125,14 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
   const callHistoryController = new CallHistoryController(callHistoryService);
 
   const adminService = new AdminService(cmsStorage);
+  // Admin -> Config lists system_config: create the default entries once (existing ones are kept)
+  cmsStorage.initializeDefaultConfigs().catch((error) => {
+    console.error('[Admin] Could not create default system config:', error);
+  });
+  // First super admin of this server, from the deploy settings (no SQL needed)
+  adminService.ensureBootstrapSuperAdmin(process.env.BOOTSTRAP_SUPER_ADMIN_NRP).catch((error) => {
+    console.error('[Admin] Could not apply BOOTSTRAP_SUPER_ADMIN_NRP:', error);
+  });
   const adminController = new AdminController(adminService);
 
   const lapsitService = new LapsitService(storage);
@@ -105,6 +142,7 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
 
   // Create isAdmin middleware
   const isAdmin = createIsAdminMiddleware(storage);
+  const isSuperAdmin = createIsSuperAdminMiddleware(storage);
 
   // Mount routes (Messages routes will be mounted after WebSocket setup)
   app.use('/api/auth', createAuthRoutes(authController));
@@ -113,8 +151,11 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
   app.use('/api', createPublicRoutes(publicController));
   app.use('/api', createAttachmentsRoutes(attachmentsController));
   app.use('/api', createCallHistoryRoutes(callHistoryController));
-  app.use('/api', createAdminRoutes(adminController, isAdmin));
+  app.use('/api', createAdminRoutes(adminController, isAdmin, isSuperAdmin));
+  // Pairing decides which servers this site trusts: super admin only
+  app.use('/api', createFederationAdminRoutes(federation, pairing, isSuperAdmin));
   app.use('/api', createLapsitRoutes(lapsitController));
+  app.use('/api/federation', createClientRoutes(federation));
 
   // FCM routes
   app.post('/api/fcm/register', isAuthenticated, fcmController.registerToken.bind(fcmController));
@@ -155,21 +196,113 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
   // every wss:// upgrade was destroyed and all call signaling was dead over HTTPS.
 
   // Setup WebSocket server with modular handlers
-  const { clients, activeGroupCalls, callConversationMap, sendToUser, broadcastToConversation, broadcastGroupUpdate, broadcastToAll } = setupWebSocketServer(httpServer, storage);
+  const wsHooks: WebSocketServerHooks = {};
+  const {
+    clients, sendToUser, broadcastToConversation, broadcastGroupUpdate, broadcastToAll, getActiveGroupCall,
+    receiveRemoteCallSignal, failRingingCallsWith, receiveRemoteGroupCommand, receiveRemoteGroupSignal, dropGroupCallsWithSite,
+  } = setupWebSocketServer(httpServer, storage, wsHooks);
+
+  realtime = {
+    getClients: () => clients,
+    sendToUser,
+    broadcastToConversation,
+    broadcastToAll,
+    broadcastGroupUpdate,
+    receiveCallSignal: receiveRemoteCallSignal,
+    failRingingCallsWith,
+    receiveGroupCommand: receiveRemoteGroupCommand,
+    receiveGroupSignal: receiveRemoteGroupSignal,
+    dropGroupCallsWithSite,
+  };
+  federation.attachRealtime(realtime);
+
+  wsHooks.onUserConnected = (userId) => {
+    messageStatus.onUserConnected(userId).catch((error) => {
+      console.error(`[MessageStatus] Failed to mark deliveries for user ${userId}:`, error);
+    });
+    federation.publishPresence(userId, 'online');
+  };
+  wsHooks.onUserDisconnected = (userId) => federation.publishPresence(userId, 'offline');
+  wsHooks.remoteOnlineUsers = () => federation.onlineRemoteUserIds();
+  wsHooks.relayCallSignal = (toUserId, fromUserId, message) => federation.relayCallSignal(toUserId, fromUserId, message);
+  // Group calls: the site that owns the group runs the room (see server/federation/group-call-signals.ts)
+  wsHooks.groupCalls = {
+    ownerSiteOf: (conversationId) => federation.ownerSiteOf(conversationId),
+    forwardGroupCommand: (ownerSite, conversationId, fromUserId, message) =>
+      federation.forwardGroupCommand(ownerSite, conversationId, fromUserId, message),
+    relayGroupSignal: (toUserId, message, conversationId) => federation.relayGroupSignal(toUserId, message, conversationId),
+    isRemoteUserOnline: (userId) => federation.isRemoteUserOnline(userId),
+  };
+  wsHooks.onTyping = (userId, conversationId, isTyping) => {
+    federation.publishTyping(conversationId, userId, isTyping).catch((error) => {
+      console.error('[Federation] Failed to publish typing:', error);
+    });
+  };
+
+  // Group changes also go to the other sites that have members in the group
+  const broadcastAndFederateGroupUpdate = async (groupId: number, updateType: string, data: any) => {
+    await broadcastGroupUpdate(groupId, updateType, data);
+    try {
+      const removedSite = typeof data?.removedMemberId === 'number' ? await federation.siteOfUser(data.removedMemberId) : null;
+      await federation.publishConversation(groupId, removedSite ? [removedSite] : []);
+    } catch (error) {
+      console.error(`[Federation] Failed to publish group ${groupId} update:`, error);
+    }
+  };
 
   // Set clients provider in users service for dynamic status management
   usersService.setClientsProvider(() => clients);
+  // Another site asks to connect: tell this site's super admins (they approve in Admin -> Federasi)
+  pairing.onIncomingRequest = (request) => {
+    void storage.getAllUsers().then((users) => {
+      for (const admin of users) {
+        if (admin.role !== 'super_admin' || admin.homeSite || admin.status === 'disabled') continue;
+        sendToUser(admin.id, {
+          type: 'federation_pair_request',
+          payload: {
+            requestId: request.id,
+            siteCode: request.siteCode,
+            siteName: request.siteName,
+            registryMatch: request.registryMatch,
+            expiresAt: new Date(request.expiresAt).toISOString(),
+          },
+        } as any);
+      }
+    }).catch((error) => console.warn('[Federation] Could not notify super admins:', error));
+  };
+
+  // Disabling or deleting an account logs it out everywhere: REST sessions and open sockets
+  adminService.setSessionRevoker(async (userId) => {
+    await revokeUserSessions(userId);
+    const sockets = clients.get(userId);
+    if (!sockets) return;
+    for (const ws of Array.from(sockets.values()) as any[]) {
+      try {
+        ws.closedByServer = true;
+        ws.send(JSON.stringify({
+          type: 'session_terminated',
+          payload: { reason: 'account_disabled', message: 'Akun Anda dinonaktifkan oleh admin site' },
+        }));
+        ws.close();
+      } catch {
+        // already closed
+      }
+    }
+  });
+  adminService.setLiveStatusProvider((user) =>
+    federation.getRemotePresence(user)?.status ?? ((clients.get(user.id)?.size ?? 0) > 0 ? 'online' : 'offline'),
+  );
 
   // Initialize NotificationService with live clients map for connectivity checks
   notificationService.initialize(clients, storage);
 
   // Initialize Messages controller with broadcast function (requires broadcastToConversation)
-  const messagesController = new MessagesController(messagesService, broadcastToConversation);
+  const messagesController = new MessagesController(messagesService, broadcastToConversation, federation, messageStatus);
   app.use('/api', createMessagesRoutes(messagesController));
 
   // Initialize Groups service and controller (requires clients and broadcastGroupUpdate)
   const groupsService = new GroupsService(storage, () => clients);
-  const groupsController = new GroupsController(groupsService, broadcastGroupUpdate);
+  const groupsController = new GroupsController(groupsService, broadcastAndFederateGroupUpdate);
   app.use('/api', createGroupsRoutes(groupsController));
 
   // Initialize WebRTC service and controller (requires sendToUser)
@@ -179,18 +312,21 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
 
   // WebRTC routes moved to clean architecture (see routes/webrtc.routes.ts)
 
-  // Active call endpoint for rejoin feature
+  // Active call endpoint for rejoin feature (also calls run by the group's owner site)
   app.get('/api/conversations/:id/active-call', isAuthenticated, (req: Request, res: Response) => {
     const conversationId = parseInt(req.params.id);
     if (isNaN(conversationId)) {
       return res.status(400).json({ error: 'Invalid conversation ID' });
     }
-    const activeCall = getActiveCallForConversation(activeGroupCalls, callConversationMap, conversationId);
+    const activeCall = getActiveGroupCall(conversationId);
     if (activeCall) {
       return res.json(activeCall);
     }
     return res.json(null);
   });
+
+  federation.start();
+  introductions.start();
 
   return httpServer;
 }

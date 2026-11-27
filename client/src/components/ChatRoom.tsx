@@ -15,6 +15,10 @@ import VoiceRecorder from './VoiceRecorder';
 import AudioPlayerInline from './AudioPlayerInline';
 import SimpleAudioPlayer from './SimpleAudioPlayer';
 import GroupManagementMobile from './GroupManagementMobile';
+import SiteBadge from './SiteBadge';
+import MessageStatusIcon from './MessageStatusIcon';
+import { useSiteStatus, useUserPresence } from '@/hooks/useFederation';
+import { getMessageStatus, laterDeliveryStatus, presenceLabel, resolvePresence, type PresenceStatus } from '@/lib/federation';
 
 import { 
   Dialog,
@@ -40,6 +44,8 @@ interface ChatMessage {
   content: string;
   timestamp: string;
   isRead: boolean;
+  /** pending | sent | delivered (see server MessageStatusService) */
+  deliveryStatus?: string;
   classification?: string;
   // Attachment fields
   hasAttachment?: boolean;
@@ -58,6 +64,44 @@ interface ChatMessage {
   };
 }
 
+const PRESENCE_TEXT_COLORS: Record<PresenceStatus, string> = {
+  online: 'text-green-400',
+  offline: 'text-gray-400',
+  connecting: 'text-yellow-400',
+  site_unreachable: 'text-red-400',
+};
+
+const MARK_READ_DELAY_MS = 500;
+
+/**
+ * Applies a `message_status` event ({ messageIds, deliveryStatus?, isRead? }) to the cached
+ * messages of a conversation. Returns false when one of the messages is not cached yet.
+ */
+function applyMessageStatus(
+  chatId: number,
+  payload: { messageIds?: unknown; deliveryStatus?: string; isRead?: boolean },
+): boolean {
+  const ids = new Set((Array.isArray(payload.messageIds) ? payload.messageIds : []).map(Number));
+  const found = new Set<number>();
+  const patch = (msg: any) => {
+    const id = Number(msg?.id);
+    if (!ids.has(id)) return msg;
+    found.add(id);
+    return {
+      ...msg,
+      ...(payload.deliveryStatus ? { deliveryStatus: laterDeliveryStatus(msg.deliveryStatus, payload.deliveryStatus) } : {}),
+      ...(payload.isRead ? { isRead: true } : {}),
+    };
+  };
+
+  queryClient.setQueryData([`/api/conversations/${chatId}/messages`], (cached: any) => {
+    if (Array.isArray(cached)) return cached.map(patch);
+    if (cached && Array.isArray(cached.messages)) return { ...cached, messages: cached.messages.map(patch) };
+    return cached;
+  });
+  return found.size === ids.size;
+}
+
 interface ChatRoomProps {
   chatId: number;
   isGroup: boolean;
@@ -66,7 +110,24 @@ interface ChatRoomProps {
 
 export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
   const { user } = useAuth();
-  const { startCall, startGroupCall, ws } = useCall();
+  const { startCall, startGroupCall, joinGroupCall, activeCall, ws } = useCall();
+  // A group call still running in this group (for "Gabung kembali" after leaving it)
+  const { data: runningGroupCall } = useQuery<{ callId: string; participants: number[]; callType: 'audio' | 'video' } | null>({
+    queryKey: [`/api/conversations/${chatId}/active-call`],
+    enabled: isGroup && !!chatId,
+    refetchInterval: 5000,
+  });
+  const inThisGroupCall = !!activeCall?.isGroupCall && Number(activeCall.groupId) === Number(chatId);
+  const canRejoinGroupCall = isGroup && !inThisGroupCall && !!runningGroupCall && runningGroupCall.participants.length > 0;
+  /** The call buttons join the call that is already running in the group instead of starting a second one. */
+  const startOrJoinGroupCall = (callType: 'audio' | 'video') => {
+    if (!chatData || !isGroup) return;
+    if (canRejoinGroupCall && runningGroupCall) {
+      void joinGroupCall(runningGroupCall.callId, chatId, chatData.name, runningGroupCall.callType);
+    } else {
+      startGroupCall(chatId, chatData.name, callType);
+    }
+  };
   const [message, setMessage] = useState('');
   const [chatData, setChatData] = useState<ChatData | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -198,6 +259,39 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
     }
   };
 
+  // Messages that arrive while this chat is open are marked read right away (batched), so their
+  // sender sees "read" without either side reopening the chat. While the tab is hidden they wait
+  // until it is visible again.
+  const markReadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unreadWhileHidden = useRef(false);
+  const scheduleMarkRead = () => {
+    if (document.visibilityState !== 'visible') {
+      unreadWhileHidden.current = true;
+      return;
+    }
+    if (markReadTimer.current) clearTimeout(markReadTimer.current);
+    markReadTimer.current = setTimeout(() => {
+      markReadTimer.current = null;
+      markMessagesAsRead();
+    }, MARK_READ_DELAY_MS);
+  };
+
+  useEffect(() => {
+    unreadWhileHidden.current = false;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && unreadWhileHidden.current) {
+        unreadWhileHidden.current = false;
+        markMessagesAsRead();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (markReadTimer.current) clearTimeout(markReadTimer.current);
+      markReadTimer.current = null;
+    };
+  }, [chatId]);
+
   // Listen for real-time updates via custom events (more reliable than direct WebSocket)
   useEffect(() => {
     console.log('🔥 CHATROOM: Setting up WebSocket message listener for chatId:', chatId);
@@ -224,6 +318,13 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
           }
         }
         
+        // Status of the user's own messages changed (pending -> sent -> delivered, or read)
+        if (message.type === 'message_status' && Number(message.payload?.conversationId) === chatId) {
+          // Not in the cache yet (the status beat the message): load it with its current status
+          if (!applyMessageStatus(chatId, message.payload)) refetchMessages();
+          return;
+        }
+
         // Handle new messages - real-time notification
         if (message.type === 'new_message') {
           console.log('🔥 CHATROOM REAL-TIME: New message received!');
@@ -276,6 +377,7 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
             if (message.payload.conversationId === chatId) {
               console.log('🔥 CHATROOM: Force refetching current conversation messages');
               refetchMessages();
+              if (Number(message.payload.senderId) !== user?.id) scheduleMarkRead();
             }
           }
           
@@ -345,7 +447,7 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
       window.removeEventListener('new-message-realtime', handleWebSocketMessage as EventListener);
       window.removeEventListener('force-message-refresh', handleForceRefresh as EventListener);
     };
-  }, [ws, chatId, queryClient, refetchMessages]);
+  }, [ws, chatId, queryClient, refetchMessages, user?.id]);
   
   // Add console log to debug message data
   useEffect(() => {
@@ -586,16 +688,29 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
   });
   
   // Fetch all users to find the other user in direct chats
-  const { data: allUsers } = useQuery({
+  // Refetched on every open: presence changes that happened while this chat was closed are not
+  // in the cache (it never goes stale), and live user_status events only cover the open chat.
+  const { data: allUsers } = useQuery<any[]>({
     queryKey: [`/api/all-users`],
     enabled: !!user && !isGroup,
+    refetchOnMount: 'always',
   });
 
   // Fetch conversation members
-  const { data: conversationMembers } = useQuery({
+  const { data: conversationMembers } = useQuery<any[]>({
     queryKey: [`/api/conversations/${chatId}/members`],
     enabled: !!chatId && !!user,
   });
+
+  // The other personnel of a direct chat, with live presence and the link status of their site
+  const otherUser = useMemo(() => {
+    if (isGroup || !Array.isArray(conversationMembers) || !Array.isArray(allUsers)) return undefined;
+    const otherId = conversationMembers.find((member) => member.userId !== user?.id)?.userId;
+    return allUsers.find((u) => u.id === otherId);
+  }, [isGroup, conversationMembers, allUsers, user?.id]);
+  const otherUserStatus = useUserPresence(otherUser?.id, otherUser?.status);
+  const otherUserSiteStatus = useSiteStatus(otherUser?.homeSite);
+  const otherUserPresence = resolvePresence(otherUserStatus, otherUser?.homeSite, otherUserSiteStatus);
 
   // Update chat data when chat changes
   useEffect(() => {
@@ -930,6 +1045,7 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
           content: msg.content || '',
           timestamp: timestamp,
           isRead: msg.isRead || false,
+          deliveryStatus: msg.deliveryStatus,
           classification: msg.classification || 'UNCLASSIFIED',
           // Attachment fields
           hasAttachment: msg.hasAttachment || false,
@@ -1029,11 +1145,12 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
               </AvatarFallback>
             </Avatar>
             <div>
-              <h3 className="text-white font-semibold text-sm">
+              <h3 className="text-white font-semibold text-sm flex items-center">
                 {chatData?.name || 'Loading...'}
+                {!isGroup && <SiteBadge siteCode={otherUser?.homeSite} className="ml-2" />}
               </h3>
-              <p className="text-xs text-gray-400">
-                {isGroup ? 'Grup Chat' : 'Online'}
+              <p className={`text-xs ${PRESENCE_TEXT_COLORS[isGroup ? 'offline' : otherUserPresence]}`}>
+                {isGroup ? 'Grup Chat' : presenceLabel(otherUserPresence, otherUser?.homeSite)}
               </p>
             </div>
           </div>
@@ -1086,12 +1203,7 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
                 variant="ghost"
                 size="icon"
                 className="text-[#a6c455] hover:bg-[#333333] h-8 w-8"
-                onClick={() => {
-                  if (chatData && isGroup) {
-                    console.log('Starting group audio call for group:', chatData.name);
-                    startGroupCall(chatId, chatData.name, 'audio');
-                  }
-                }}
+                onClick={() => startOrJoinGroupCall('audio')}
                 title="Group Audio Call"
               >
                 <Phone className="h-4 w-4" />
@@ -1100,12 +1212,7 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
                 variant="ghost"
                 size="icon"
                 className="text-[#a6c455] hover:bg-[#333333] h-8 w-8"
-                onClick={() => {
-                  if (chatData && isGroup) {
-                    console.log('Starting group video call for group:', chatData.name);
-                    startGroupCall(chatId, chatData.name, 'video');
-                  }
-                }}
+                onClick={() => startOrJoinGroupCall('video')}
                 title="Group Video Call"
               >
                 <Video className="h-4 w-4" />
@@ -1275,6 +1382,23 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
         </DialogContent>
       </Dialog>
       
+      {/* A group call is still going on in this group: join it again */}
+      {canRejoinGroupCall && runningGroupCall && (
+        <div className="flex items-center justify-between gap-3 border-b border-[#333333] bg-[#1f2a16] px-4 py-2 text-sm">
+          <span className="flex items-center gap-2 text-[#a6c455]">
+            {runningGroupCall.callType === 'video' ? <Video className="h-4 w-4" /> : <Phone className="h-4 w-4" />}
+            Panggilan grup {runningGroupCall.callType === 'video' ? 'video' : 'suara'} sedang berlangsung ({runningGroupCall.participants.length} peserta)
+          </span>
+          <Button
+            size="sm"
+            className="bg-[#a6c455] text-black hover:bg-[#b8d466]"
+            onClick={() => startOrJoinGroupCall(runningGroupCall.callType)}
+          >
+            Gabung
+          </Button>
+        </div>
+      )}
+
       {/* Messages container with space for input at bottom */}
       <div
         className="flex-1 overflow-y-auto overflow-x-hidden p-4 pb-32 space-y-6"
@@ -1486,6 +1610,7 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
                       <span className="text-[10px] text-gray-300">
                         {formatMessageTime(msg.timestamp)}
                       </span>
+                      {isOwnMessage && <MessageStatusIcon status={getMessageStatus(msg)} />}
                     </div>
                   </div>
                 </div>

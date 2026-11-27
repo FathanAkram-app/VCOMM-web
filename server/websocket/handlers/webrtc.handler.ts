@@ -1,7 +1,7 @@
 import { WebSocket } from 'ws';
 import { IStorage } from '../../storage';
-import { AuthenticatedWebSocket, ClientsMap, OneOnOneCallsMap } from '../utils/types';
-import { sendToClient, getUserClient } from '../utils/send';
+import type { WebSocketMessage } from '@shared/schema';
+import { AuthenticatedWebSocket, CallDelivery, ClientsMap, OneOnOneCallsMap } from '../utils/types';
 
 // Helper to send to all connections of a user
 function sendToAllUserConnections(clients: ClientsMap, userId: number, message: any): boolean {
@@ -22,7 +22,9 @@ function sendToAllUserConnections(clients: ClientsMap, userId: number, message: 
 export function createWebRTCHandlers(
   storage: IStorage,
   clients: ClientsMap,
-  activeOneOnOneCalls?: OneOnOneCallsMap
+  activeOneOnOneCalls?: OneOnOneCallsMap,
+  // Sends to the peer's sockets, or to their site when the peer is a user of another site
+  deliver: CallDelivery = async (toUserId, message) => sendToAllUserConnections(clients, toUserId, message) ? 'delivered' : 'offline'
 ) {
   // Resolve the peer to relay 1:1 signaling to. Prefer an explicit target (the mobile app sends
   // one); otherwise look up the other party of this callId (the web client sends signaling
@@ -51,18 +53,15 @@ export function createWebRTCHandlers(
     // Remember the pair from the offer so the answer/ICE can be routed even if the peer omits a target.
     if (toUserId) rememberCall(callId, ws.userId, toUserId);
 
-    const offerMessage = {
+    const offerMessage: WebSocketMessage = {
       type: 'webrtc_offer',
       payload: { callId, offer, callType, callerUserId, callerName, conversationId, fromUserId: ws.userId }
     };
 
     const peer = resolvePeer(callId, ws.userId, toUserId);
     if (peer) {
-      if (sendToAllUserConnections(clients, peer, offerMessage)) {
-        console.log(`[WebRTC] Sent offer to user ${peer}`);
-      } else {
-        console.log(`[WebRTC] Peer ${peer} not connected for offer on call ${callId}`);
-      }
+      const delivery = await deliver(peer, offerMessage, ws.userId);
+      console.log(`[WebRTC] Offer for call ${callId} to user ${peer}: ${delivery}`);
     } else {
       // Unknown call and no target: last-resort broadcast (legacy web flow). Receivers filter by
       // callId. fromUserId is included so they can also discriminate by sender.
@@ -80,7 +79,7 @@ export function createWebRTCHandlers(
     // The answerer is the callee; record the pair so subsequent ICE routes correctly.
     if (toUserId) rememberCall(callId, toUserId, ws.userId);
 
-    const answerMessage = {
+    const answerMessage: WebSocketMessage = {
       type: 'webrtc_answer',
       payload: { callId, answer, fromUserId: ws.userId }
     };
@@ -88,8 +87,9 @@ export function createWebRTCHandlers(
     const peer = resolvePeer(callId, ws.userId, toUserId);
     console.log(`[WebRTC] Relaying answer for call ${callId} to user ${peer ?? 'broadcast'}`);
     if (peer) {
-      if (!sendToAllUserConnections(clients, peer, answerMessage)) {
-        console.log(`[WebRTC] Peer ${peer} not connected for answer on call ${callId}`);
+      const delivery = await deliver(peer, answerMessage, ws.userId);
+      if (delivery !== 'delivered' && delivery !== 'relayed') {
+        console.log(`[WebRTC] Peer ${peer} not reachable for answer on call ${callId} (${delivery})`);
       }
     } else {
       clients.forEach((_userClients, userId) => {
@@ -103,7 +103,7 @@ export function createWebRTCHandlers(
     if (!ws.userId) return;
 
     const { callId, candidate, targetUserId, fromUserId } = data.payload || data;
-    const iceMessage = {
+    const iceMessage: WebSocketMessage = {
       type: 'webrtc_ice_candidate',
       payload: { callId, candidate, fromUserId: fromUserId || ws.userId }
     };
@@ -111,8 +111,9 @@ export function createWebRTCHandlers(
     const peer = resolvePeer(callId, ws.userId, targetUserId);
     console.log(`[WebRTC] Relaying ICE for call ${callId} from ${fromUserId || ws.userId} to ${peer ?? 'broadcast'}`);
     if (peer) {
-      if (!sendToAllUserConnections(clients, peer, iceMessage)) {
-        console.log(`[WebRTC] Peer ${peer} not connected for ICE on call ${callId}`);
+      const delivery = await deliver(peer, iceMessage, ws.userId);
+      if (delivery !== 'delivered' && delivery !== 'relayed') {
+        console.log(`[WebRTC] Peer ${peer} not reachable for ICE on call ${callId} (${delivery})`);
       }
     } else {
       let sentCount = 0;

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { AdminController } from '../controllers/admin.controller';
 import { isAuthenticated } from '../auth';
 
-export function createAdminRoutes(adminController: AdminController, isAdmin: any): Router {
+export function createAdminRoutes(adminController: AdminController, isAdmin: any, isSuperAdmin: any): Router {
   const router = Router();
 
   // Config Management
@@ -23,7 +23,8 @@ export function createAdminRoutes(adminController: AdminController, isAdmin: any
 
   // Users Management
   router.get('/admin/users', isAuthenticated, isAdmin, adminController.getAllUsers);
-  router.put('/admin/users/:id/role', isAuthenticated, isAdmin, adminController.updateUserRole);
+  // Roles: super admin only (AdminService also refuses changing one's own role or the last super admin)
+  router.put('/admin/users/:id/role', isAuthenticated, isSuperAdmin, adminController.updateUserRole);
   router.put('/admin/users/:id/status', isAuthenticated, isAdmin, adminController.updateUserStatus);
   router.delete('/admin/users/:id', isAuthenticated, isAdmin, adminController.deleteUser);
 

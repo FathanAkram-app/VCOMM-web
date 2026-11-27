@@ -1,7 +1,16 @@
 import { WebSocket } from 'ws';
 import { IStorage } from '../../storage';
-import { AuthenticatedWebSocket, ClientsMap, GroupCallsMap } from '../utils/types';
-import { sendToClient, getUserClient } from '../utils/send';
+import type { WebSocketMessage } from '@shared/schema';
+import { AuthenticatedWebSocket, ClientsMap, GroupCallsMap, GroupDelivery } from '../utils/types';
+
+export type GroupCallEndReason = 'no_answer' | 'all_declined' | 'everyone_left' | 'no_participants';
+
+const GROUP_CALL_END_MESSAGES: Record<GroupCallEndReason, string> = {
+  no_answer: 'Tidak ada yang menjawab',
+  all_declined: 'Semua anggota menolak panggilan',
+  everyone_left: 'Semua peserta sudah keluar',
+  no_participants: 'Tidak ada anggota grup yang online',
+};
 
 // Helper to send to all connections of a user
 function sendToAllUserConnections(clients: ClientsMap, userId: number, message: any): boolean {
@@ -44,7 +53,11 @@ export function createGroupCallHandlers(
   storage: IStorage,
   clients: ClientsMap,
   activeGroupCalls: GroupCallsMap,
-  callConversationMap: Map<string, number>
+  callConversationMap: Map<string, number>,
+  // Group call messages go to the user's sockets, or to their site for users of another site
+  deliver: GroupDelivery = async (toUserId, message) => sendToAllUserConnections(clients, toUserId, message),
+  // Local user with a live socket, or remote user who is online on a connected site
+  isUserReachable: (userId: number) => boolean = (userId) => (clients.get(userId)?.size ?? 0) > 0
 ) {
   // Users who declined a given group call — excluded from rejoin re-invitations so a member who
   // said no isn't re-rung every time someone rejoins. Cleared when the call ends.
@@ -56,16 +69,140 @@ export function createGroupCallHandlers(
     const participants = activeGroupCalls.get(callId);
     if (!participants || participants.size === 0) return false;
     for (const uid of participants) {
-      const c = clients.get(uid);
-      if (c && c.size > 0) return true;
+      if (isUserReachable(uid)) return true;
     }
     return false;
   }
+
+  // Ringing rules (like WhatsApp): a call nobody has picked up ends when every invitee declined or
+  // after the ring timeout; an answered call ends once only one person is left in it.
+  const RING_TIMEOUT_MS = Number(process.env.GROUP_CALL_RING_TIMEOUT_MS) || 30000;
+  const callInitiator: Map<string, number> = new Map();
+  const invitedUsers: Map<string, Set<number>> = new Map();
+  // Calls someone other than the initiator has joined
+  const answeredCalls: Set<string> = new Set();
+  const callTypes: Map<string, 'audio' | 'video'> = new Map();
+
+  // Every few seconds each participant of an answered call gets the full participant list. A
+  // device on an unstable link that missed a join or a leave then converges by itself, without
+  // a refresh (a leave is otherwise sent only once).
+  const SYNC_INTERVAL_MS = Number(process.env.GROUP_CALL_SYNC_MS) || 10000;
+  // Names change rarely: the periodic list must not read every participant from the database
+  const NAME_TTL_MS = 5 * 60_000;
+  const names = new Map<number, { name: string; at: number }>();
+  // A rejoin through start_group_call sends the WebRTC init itself; the join_group_call the app
+  // sends right after must not send it a second time. Key: `${callId}:${userId}`.
+  const recentRejoins = new Map<string, number>();
+  const REJOIN_DEDUP_MS = 5000;
+
+  async function participantDataOf(ids: number[]) {
+    const now = Date.now();
+    return Promise.all(ids.map(async (userId) => {
+      const cached = names.get(userId);
+      if (cached && now - cached.at < NAME_TTL_MS) return { userId, userName: cached.name };
+      const u = await storage.getUser(userId);
+      const name = u?.callsign || u?.fullName || `User ${userId}`;
+      names.set(userId, { name, at: now });
+      return { userId, userName: name };
+    }));
+  }
+
+  /** The full participant list of a call this site runs. Apps replace their list with it. */
+  async function participantsSnapshot(callId: string): Promise<WebSocketMessage | null> {
+    const participants = Array.from(activeGroupCalls.get(callId) || []);
+    if (participants.length === 0) return null;
+    return {
+      type: 'group_call_participants_update',
+      payload: {
+        callId,
+        groupId: callConversationMap.get(callId),
+        participants,
+        participantData: await participantDataOf(participants),
+        callType: callTypes.get(callId),
+        fullSync: true,
+        timestamp: Date.now(),
+      },
+    };
+  }
+
+  /** Sends the full list of a call this site runs to one user. False when the call has nobody. */
+  async function sendParticipantsSnapshot(callId: string, toUserId: number): Promise<boolean> {
+    const snapshot = await participantsSnapshot(callId);
+    if (!snapshot) return false;
+    await deliver(toUserId, snapshot, callConversationMap.get(callId) ?? null);
+    return true;
+  }
+
+  /** Calls run here that the user is in. */
+  function callsOf(userId: number): string[] {
+    return Array.from(activeGroupCalls.entries())
+      .filter(([, participants]) => participants.has(userId))
+      .map(([callId]) => callId);
+  }
+
+  async function syncAllCalls() {
+    const now = Date.now();
+    for (const [key, at] of Array.from(recentRejoins.entries())) {
+      if (now - at > REJOIN_DEDUP_MS) recentRejoins.delete(key);
+    }
+    for (const callId of Array.from(activeGroupCalls.keys())) {
+      // While it rings only the initiator is in it: nothing to converge
+      if (!answeredCalls.has(callId)) continue;
+      try {
+        const snapshot = await participantsSnapshot(callId);
+        if (!snapshot) continue;
+        const conversationId = callConversationMap.get(callId) ?? null;
+        for (const userId of snapshot.payload.participants as number[]) {
+          await deliver(userId, snapshot, conversationId);
+        }
+      } catch (error) {
+        console.error(`[Group Call] Periodic participant sync of ${callId} failed:`, error);
+      }
+    }
+  }
+  const syncTimer = setInterval(() => void syncAllCalls(), SYNC_INTERVAL_MS);
+  syncTimer.unref?.();
 
   function endGroupCallState(callId: string) {
     activeGroupCalls.delete(callId);
     callConversationMap.delete(callId);
     declinedUsers.delete(callId);
+    callInitiator.delete(callId);
+    invitedUsers.delete(callId);
+    answeredCalls.delete(callId);
+    callTypes.delete(callId);
+  }
+
+  /** End a call for everyone in the group (on every site), with the reason the apps show. */
+  async function endGroupCall(callId: string, reason: GroupCallEndReason) {
+    if (!activeGroupCalls.has(callId)) return;
+    const conversationId = callConversationMap.get(callId) ?? null;
+    endGroupCallState(callId);
+    console.log(`[Group Call] Ending call ${callId}: ${reason}`);
+
+    const status = reason === 'everyone_left' ? 'ended' : reason === 'all_declined' ? 'rejected' : 'missed';
+    try {
+      await storage.updateCallStatus(callId, status);
+    } catch (error) {
+      console.error(`[Group Call] Error updating status of call ${callId}:`, error);
+    }
+    if (!conversationId) return;
+    try {
+      const members = await storage.getConversationMembers(conversationId);
+      for (const member of members) {
+        await deliver(member.userId, {
+          type: 'group_call_ended',
+          payload: { callId, groupId: conversationId, reason, message: GROUP_CALL_END_MESSAGES[reason] }
+        }, conversationId);
+      }
+    } catch (error) {
+      console.error(`[Group Call] Error broadcasting end of call ${callId}:`, error);
+    }
+  }
+
+  /** Audio or video, for a call this site runs (used by the active-call endpoint for rejoin). */
+  function getCallType(callId: string): 'audio' | 'video' | undefined {
+    return callTypes.get(callId);
   }
   async function handleStartGroupCall(ws: AuthenticatedWebSocket, data: any) {
     if (!ws.userId) return;
@@ -86,6 +223,7 @@ export function createGroupCallHandlers(
       console.log(`[Group Call] Found existing group call ${existingCallId} for group ${groupId}`);
       // Join existing call instead of creating new one
       activeGroupCalls.get(existingCallId)!.add(fromUserId);
+      recentRejoins.set(`${existingCallId}:${fromUserId}`, Date.now());
 
       // Get current participants list
       const participants = Array.from(activeGroupCalls.get(existingCallId) || []);
@@ -105,7 +243,7 @@ export function createGroupCallHandlers(
           // Skip the rejoiner, anyone already in the call, AND anyone who already declined it
           // (don't re-ring a member who said no every time someone rejoins).
           if (member.userId !== fromUserId && !existingParticipants.has(member.userId) && !alreadyDeclined.has(member.userId)) {
-            if (sendToAllUserConnections(clients, member.userId, {
+            if (await deliver(member.userId, {
                 type: 'incoming_group_call',
                 payload: {
                   callId: existingCallId,
@@ -115,8 +253,9 @@ export function createGroupCallHandlers(
                   fromUserId,
                   fromUserName
                 }
-              })) {
+              }, groupId)) {
               invitationsSent++;
+              invitedUsers.get(existingCallId)?.add(member.userId);
               console.log(`[Group Call] Sent group call invitation to user ${member.userId}`);
             }
           }
@@ -133,20 +272,21 @@ export function createGroupCallHandlers(
 
         // Broadcast participant update to all group members (with names)
         for (const member of members) {
-          sendToAllUserConnections(clients, member.userId, {
+          await deliver(member.userId, {
             type: 'group_call_participants_update',
             payload: {
               callId: existingCallId,
               participants,
               participantData,
-              newParticipant: fromUserId
+              newParticipant: fromUserId,
+              callType: callTypes.get(existingCallId)
             }
-          });
+          }, groupId);
         }
 
         // Send group_call_initiated to the rejoiner with the EXISTING callId
         // so the mobile app can update its local state
-        sendToAllUserConnections(clients, fromUserId, {
+        await deliver(fromUserId, {
           type: 'group_call_initiated',
           payload: {
             callId: existingCallId,
@@ -159,7 +299,7 @@ export function createGroupCallHandlers(
             isRejoin: true,
             message: `Joined existing group call with ${participants.length} participants.`
           }
-        });
+        }, groupId);
 
         // Send initiate_group_webrtc to the rejoiner after a delay
         // so they know which participants to create WebRTC connections with
@@ -174,14 +314,14 @@ export function createGroupCallHandlers(
             })
           );
 
-          sendToAllUserConnections(clients, fromUserId, {
+          await deliver(fromUserId, {
             type: 'initiate_group_webrtc',
             payload: {
               callId: existingCallId,
               participants: participantData,
               timestamp: Date.now()
             }
-          });
+          }, groupId);
           console.log(`[Group Call] 🚀 Sent WebRTC initiation to rejoiner ${fromUserId} for existing call ${existingCallId}`);
         }, 500);
 
@@ -195,6 +335,9 @@ export function createGroupCallHandlers(
       // Create new group call with enhanced stability
       activeGroupCalls.set(callId, new Set([fromUserId]));
       callConversationMap.set(callId, groupId);
+      callInitiator.set(callId, fromUserId);
+      callTypes.set(callId, callType === 'video' ? 'video' : 'audio');
+      invitedUsers.set(callId, new Set());
       console.log(`[Group Call] Mapped callId ${callId} → conversationId ${groupId}`);
 
       // Idle-cleanup: only wipe the call after 30 minutes IF nobody with a live socket is still in
@@ -225,14 +368,14 @@ export function createGroupCallHandlers(
 
       for (const member of members) {
         if (member.userId !== fromUserId) {
-          const userClients = clients.get(member.userId);
-          const hasConnection = userClients && userClients.size > 0;
+          // Members of other sites count when they are online and their site is connected
+          const hasConnection = isUserReachable(member.userId);
           console.log(`[Group Call] Checking member ${member.userId}: hasConnection=${hasConnection}`);
 
           if (hasConnection) {
             onlineMembers++;
 
-            const inviteMessage = {
+            const inviteMessage: WebSocketMessage = {
               type: 'incoming_group_call',
               payload: {
                 callId,
@@ -248,8 +391,9 @@ export function createGroupCallHandlers(
             };
 
             console.log(`[Group Call] 📤 Sending enhanced invite to user ${member.userId}`);
-            if (sendToAllUserConnections(clients, member.userId, inviteMessage)) {
+            if (await deliver(member.userId, inviteMessage, groupId)) {
               invitationsSent++;
+              invitedUsers.get(callId)?.add(member.userId);
               console.log(`[Group Call] ✅ Sent enhanced group call invitation to user ${member.userId}`);
             }
           } else {
@@ -261,7 +405,7 @@ export function createGroupCallHandlers(
       }
 
       // Send confirmation to initiator with enhanced info
-      sendToAllUserConnections(clients, fromUserId, {
+      await deliver(fromUserId, {
         type: 'group_call_initiated',
         payload: {
           callId,
@@ -272,21 +416,9 @@ export function createGroupCallHandlers(
           success: true,
           message: `Group call started. ${invitationsSent} invitations sent to online members.`
         }
-      });
+      }, groupId);
 
       console.log(`[Group Call] Enhanced group call ${callId} initiated: ${invitationsSent} invitations sent to ${onlineMembers} online members`);
-
-      // If no invitations were sent, notify the initiator
-      if (invitationsSent === 0) {
-        sendToAllUserConnections(clients, fromUserId, {
-          type: 'group_call_no_participants',
-          payload: {
-            callId,
-            message: 'No group members are currently online to receive the call invitation. Please try again when other members are active.'
-          }
-        });
-        console.log(`[Group Call] ⚠️ Notified initiator ${fromUserId} that no members are online`);
-      }
 
       // Log group call initiation to call history
       await storage.addCallHistory({
@@ -307,6 +439,27 @@ export function createGroupCallHandlers(
       }
       activeGroupCalls.get(callId)!.add(fromUserId);
       console.log(`[Group Call] Added initiator ${fromUserId} to call ${callId}`);
+
+      // Nobody could be invited: tell the initiator and close the room right away
+      if (invitationsSent === 0) {
+        await deliver(fromUserId, {
+          type: 'group_call_no_participants',
+          payload: {
+            callId,
+            message: 'No group members are currently online to receive the call invitation. Please try again when other members are active.'
+          }
+        }, groupId);
+        console.log(`[Group Call] ⚠️ Notified initiator ${fromUserId} that no members are online`);
+        await endGroupCall(callId, 'no_participants');
+        return;
+      }
+
+      // Nobody picked up in time: the call ends for the initiator and stops ringing everywhere
+      setTimeout(() => {
+        if (activeGroupCalls.has(callId) && !answeredCalls.has(callId)) {
+          void endGroupCall(callId, 'no_answer');
+        }
+      }, RING_TIMEOUT_MS);
     } catch (error) {
       console.error(`[Group Call] Error getting group members for group ${groupId}:`, error);
     }
@@ -339,9 +492,7 @@ export function createGroupCallHandlers(
     // empty call with no error.)
     if (!activeGroupCalls.has(callId) || activeGroupCalls.get(callId)!.size === 0) {
       console.log(`[Group Call] join for unknown/ended call ${callId} — replying group_call_ended`);
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'group_call_ended', payload: { callId, reason: 'call_ended' } }));
-      }
+      await deliver(userId, { type: 'group_call_ended', payload: { callId, reason: 'call_ended' } }, groupId ?? null);
       return;
     }
 
@@ -350,6 +501,7 @@ export function createGroupCallHandlers(
 
     // Add user to the group call participants
     activeGroupCalls.get(callId)!.add(userId);
+    if (userId !== callInitiator.get(callId)) answeredCalls.add(callId);
 
     // Get current participants list
     const participants = Array.from(activeGroupCalls.get(callId) || []);
@@ -358,10 +510,17 @@ export function createGroupCallHandlers(
     // Update participants in call history
     await storage.updateGroupCallParticipants(callId, participants.map(id => id.toString()));
 
-    // If user was already added by handleStartGroupCall (rejoin case), skip duplicate WebRTC initiation
     if (alreadyInCall) {
-      console.log(`[Group Call] User ${userId} already in call ${callId} (rejoin), skipping duplicate WebRTC init`);
-      return;
+      // Added a moment ago by handleStartGroupCall (rejoin), which sent the WebRTC init already
+      const rejoinedAt = recentRejoins.get(`${callId}:${userId}`);
+      if (rejoinedAt && Date.now() - rejoinedAt < REJOIN_DEDUP_MS) {
+        recentRejoins.delete(`${callId}:${userId}`);
+        console.log(`[Group Call] User ${userId} already in call ${callId} (rejoin), skipping duplicate WebRTC init`);
+        return;
+      }
+      // Still listed here (its old socket was not reaped yet) but its app lost the call, e.g.
+      // after a reconnect: it gets the list and sets up its connections again, like a new joiner
+      console.log(`[Group Call] User ${userId} joins call ${callId} again while still listed: resending the call state`);
     }
 
     try {
@@ -377,17 +536,18 @@ export function createGroupCallHandlers(
       console.log(`[Group Call] Sending participant update to ${participants.length} call participants`);
 
       for (const participantId of participants) {
-        const updateMessage = {
+        const updateMessage: WebSocketMessage = {
           type: 'group_call_participants_update',
           payload: {
             callId,
             participants,
             participantData,
-            newParticipant: userId
+            newParticipant: userId,
+            callType: callTypes.get(callId)
           }
         };
 
-        if (sendToAllUserConnections(clients, participantId, updateMessage)) {
+        if (await deliver(participantId, updateMessage, groupId ?? callConversationMap.get(callId) ?? null)) {
           console.log(`[Group Call] ✅ Participants update sent to user ${participantId}`);
         } else {
           console.log(`[Group Call] ❌ Cannot send participants update to user ${participantId}: no active connections`);
@@ -398,7 +558,7 @@ export function createGroupCallHandlers(
       // The new joiner will create offers to all existing participants
       setTimeout(async () => {
 
-        const webrtcMessage = {
+        const webrtcMessage: WebSocketMessage = {
           type: 'initiate_group_webrtc',
           payload: {
             callId,
@@ -407,7 +567,7 @@ export function createGroupCallHandlers(
           }
         };
         console.log(`[Group Call] 🚀 Sending WebRTC initiation to new joiner ${userId}`);
-        sendToAllUserConnections(clients, userId, webrtcMessage);
+        await deliver(userId, webrtcMessage, groupId ?? callConversationMap.get(callId) ?? null);
       }, 500);
 
       console.log(`[Group Call] Broadcasted participant update for call ${callId}`);
@@ -435,12 +595,14 @@ export function createGroupCallHandlers(
 
       // If no participants left, remove the call entirely
       if (participants.length === 0) {
+        // Cancelled before anyone picked up: missed for the others
+        const wasAnswered = answeredCalls.has(callId);
         endGroupCallState(callId);
         console.log(`[Group Call] Call ${callId} has no participants, removing from active calls`);
 
         // Update call status to ended
         try {
-          await storage.updateCallStatus(callId, 'ended');
+          await storage.updateCallStatus(callId, wasAnswered ? 'ended' : 'missed');
         } catch (error) {
           console.error('[Group Call] Error updating call status:', error);
         }
@@ -450,16 +612,19 @@ export function createGroupCallHandlers(
           try {
             const members = await storage.getConversationMembers(conversationIdForCall);
             for (const member of members) {
-              sendToAllUserConnections(clients, member.userId, {
+              await deliver(member.userId, {
                 type: 'group_call_ended',
                 payload: { callId, groupId: conversationIdForCall }
-              });
+              }, conversationIdForCall);
             }
             console.log(`[Group Call] Broadcasted group_call_ended for call ${callId}`);
           } catch (error) {
             console.error('[Group Call] Error broadcasting group_call_ended:', error);
           }
         }
+      } else if (answeredCalls.has(callId) && participants.length === 1) {
+        // Everyone else left an answered call: it ends for the last one too
+        await endGroupCall(callId, 'everyone_left');
       } else {
         // Update participants in call history
         try {
@@ -469,16 +634,16 @@ export function createGroupCallHandlers(
         }
 
         // Notify remaining participants that this user left
-        participants.forEach(participantId => {
-          sendToAllUserConnections(clients, participantId, {
+        for (const participantId of participants) {
+          await deliver(participantId, {
             type: 'participant_left',
             payload: {
               callId,
               userId,
               participants
             }
-          });
-        });
+          }, conversationIdForCall ?? null);
+        }
         console.log(`[Group Call] Notified ${participants.length} participants that user ${userId} left`);
       }
     } else {
@@ -499,11 +664,18 @@ export function createGroupCallHandlers(
       // Record the decline so rejoins don't re-ring this user, and remove them from any active
       // call for this group.
       let anyStillActive = false;
-      for (const [activeCallId, convId] of callConversationMap.entries()) {
+      const allDeclined: string[] = [];
+      for (const [activeCallId, convId] of Array.from(callConversationMap.entries())) {
         if (convId === groupId && activeGroupCalls.has(activeCallId)) {
           const declined = declinedUsers.get(activeCallId) || new Set<number>();
           declined.add(fromUserId);
           declinedUsers.set(activeCallId, declined);
+
+          const invited = invitedUsers.get(activeCallId);
+          if (!answeredCalls.has(activeCallId) && invited && invited.size > 0 &&
+              Array.from(invited).every((id) => declined.has(id))) {
+            allDeclined.push(activeCallId);
+          }
 
           const participants = activeGroupCalls.get(activeCallId)!;
           if (participants.has(fromUserId)) {
@@ -535,7 +707,7 @@ export function createGroupCallHandlers(
       let notificationsSent = 0;
       for (const member of members) {
         if (member.userId !== fromUserId) { // Don't send to the person who rejected
-          if (sendToAllUserConnections(clients, member.userId, {
+          if (await deliver(member.userId, {
             type: 'group_call_rejected',
             payload: {
               callId,
@@ -543,13 +715,18 @@ export function createGroupCallHandlers(
               rejectedByUserId: fromUserId,
               rejectedByUserName: userName
             }
-          })) {
+          }, groupId)) {
             notificationsSent++;
             console.log(`[Group Call] Sent rejection notification to user ${member.userId}`);
           }
         }
       }
       console.log(`[Group Call] Sent ${notificationsSent} group call rejection notifications`);
+
+      // Nobody is going to pick up: the call ends for the initiator too
+      for (const declinedCallId of allDeclined) {
+        await endGroupCall(declinedCallId, 'all_declined');
+      }
 
     } catch (error) {
       console.error('[Group Call] Error handling group call rejection:', error);
@@ -559,63 +736,69 @@ export function createGroupCallHandlers(
   async function handleRequestGroupParticipants(ws: AuthenticatedWebSocket, data: any) {
     if (!ws.userId) return;
 
-    const { callId, groupId, requestingUserId } = data.payload;
+    const { callId, groupId } = data.payload;
+    // The socket's user (or, from another site, the user the federation checked), never the payload
+    const requestingUserId = ws.userId;
     console.log(`[Group Call] User ${requestingUserId} requesting participants for call ${callId}`);
 
-    // Get current participants list
-    const participants = Array.from(activeGroupCalls.get(callId) || []);
-    console.log(`[Group Call] Current participants in ${callId}:`, participants);
-
-    if (participants.length > 0) {
-      try {
-        // Get participant names
-        const participantNames = await Promise.all(
-          participants.map(async (userId) => {
-            const user = await storage.getUser(userId);
-            return {
-              userId: userId,
-              userName: user?.callsign || user?.fullName || `User ${userId}`,
-              audioEnabled: true,
-              videoEnabled: true,
-              stream: null
-            };
-          })
-        );
-
-        // Send participant update to requesting user
-        const participantUpdateMessage = {
-          type: 'group_call_participants_update',
-          payload: {
-            callId,
-            participants: participants,
-            participantData: participantNames,
-            fullSync: true,
-            timestamp: Date.now()
-          }
-        };
-
-        console.log(`[Group Call] 🔄 Sending participant update to user ${requestingUserId}:`, participantUpdateMessage);
-        sendToAllUserConnections(clients, requestingUserId, participantUpdateMessage);
-
-      } catch (error) {
-        console.error(`[Group Call] Error processing participant request:`, error);
-      }
-    } else {
+    let sent = false;
+    try {
+      sent = await sendParticipantsSnapshot(callId, requestingUserId);
+    } catch (error) {
+      console.error(`[Group Call] Error processing participant request:`, error);
+      return;
+    }
+    if (!sent) {
       // The call has no participants (ended / wiped / unknown). Reply so the requester's recovery
       // poll converges instead of hanging forever rendering stale tiles.
       console.log(`[Group Call] No participants for call ${callId} — replying group_call_ended`);
-      sendToAllUserConnections(clients, requestingUserId || ws.userId, {
+      await deliver(requestingUserId, {
         type: 'group_call_ended',
         payload: { callId, reason: 'no_participants' }
-      });
+      }, groupId ?? null);
+    }
+  }
+
+  /**
+   * A command from a user of another site, for a group call this site runs. The federation layer
+   * has checked the sender and set `fromUserId` to their (shadow) id here; the handlers act as
+   * that user, exactly as for a local socket.
+   */
+  async function receiveRemoteCommand(fromUserId: number, message: { type: string; payload: any }) {
+    const actor = { userId: fromUserId } as AuthenticatedWebSocket;
+    switch (message.type) {
+      case 'start_group_call': return handleStartGroupCall(actor, message);
+      case 'join_group_call': return handleJoinGroupCall(actor, message);
+      case 'leave_group_call': return handleLeaveGroupCall(actor, message);
+      case 'reject_group_call': return handleRejectGroupCall(actor, message);
+      case 'request_group_participants': return handleRequestGroupParticipants(actor, message);
+    }
+  }
+
+  /**
+   * The link to another site went down: its users can no longer take part in the calls this site
+   * runs. They are removed as if they had left (the others are told, an empty call ends).
+   */
+  async function dropParticipants(userIds: ReadonlySet<number>) {
+    for (const [callId, participants] of Array.from(activeGroupCalls.entries())) {
+      const gone = Array.from(participants).filter((id) => userIds.has(id));
+      for (const userId of gone) {
+        await handleLeaveGroupCall({ userId } as AuthenticatedWebSocket, { payload: { callId } });
+      }
     }
   }
 
   return {
+    callsOf,
+    sendParticipantsSnapshot,
+    stop: () => clearInterval(syncTimer),
     handleStartGroupCall,
     handleJoinGroupCall,
     handleLeaveGroupCall,
     handleRejectGroupCall,
-    handleRequestGroupParticipants
+    handleRequestGroupParticipants,
+    receiveRemoteCommand,
+    dropParticipants,
+    getCallType
   };
 }

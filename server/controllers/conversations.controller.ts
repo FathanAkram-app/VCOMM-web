@@ -1,9 +1,15 @@
 import { Response } from 'express';
 import { AuthRequest } from '../auth';
 import { ConversationsService } from '../services/conversations.service';
+import type { FederationService } from '../federation/federation.service';
+import type { MessageStatusService } from '../services/message-status.service';
 
 export class ConversationsController {
-  constructor(private conversationsService: ConversationsService) {}
+  constructor(
+    private conversationsService: ConversationsService,
+    private federation?: Pick<FederationService, 'publishConversation'>,
+    private messageStatus?: MessageStatusService
+  ) {}
 
   getUserConversations = async (req: AuthRequest, res: Response): Promise<Response | void> => {
     try {
@@ -106,6 +112,13 @@ export class ConversationsController {
         }
       }
 
+      // Share the new group with the other sites its members belong to
+      try {
+        await this.federation?.publishConversation(conversation.id);
+      } catch (error) {
+        console.error('[Federation] Failed to publish new conversation:', error);
+      }
+
       return res.status(201).json(conversation);
     } catch (error) {
       console.error('Error creating conversation:', error);
@@ -196,7 +209,12 @@ export class ConversationsController {
       }
 
       const conversationId = parseInt(req.params.id);
-      await this.conversationsService.markConversationAsRead(userId, conversationId);
+      if (this.messageStatus) {
+        // Also tells the senders (here and on other sites) that their messages were read
+        await this.messageStatus.markConversationRead(conversationId, userId);
+      } else {
+        await this.conversationsService.markConversationAsRead(userId, conversationId);
+      }
 
       return res.json({ message: 'Conversation marked as read' });
     } catch (error) {

@@ -13,6 +13,9 @@ import { Input } from '@/components/ui/input';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/use-toast';
 import ChatRoom from '../components/ChatRoom';
+import SiteBadge from '../components/SiteBadge';
+import PersonnelPicker from '../components/PersonnelPicker';
+import SiteStatusPanel from '../components/SiteStatusPanel';
 import IncomingCallModal from '../components/IncomingCallModal';
 import GroupCall from '../components/GroupCall';
 import GroupVideoCallSimple from '../components/GroupVideoCallSimple';
@@ -29,6 +32,7 @@ import { useQuery } from '@tanstack/react-query';
 import { usePWA } from '../hooks/usePWA';
 import { Download, Smartphone } from 'lucide-react';
 import { useMenuConfig } from '../hooks/useMenuConfig';
+import Admin from './Admin';
 
 // PWA Install Button Component
 const PWAInstallButton = () => {
@@ -78,7 +82,7 @@ const PWAInstallButton = () => {
   );
 };
 
-export default function Chat() {
+export default function Chat({ initialView = 'chats' }: { initialView?: 'chats' | 'admin' }) {
   const [user, setUser] = useState<any>(null);
   const [, navigate] = useLocation();
   const { activeCall } = useCall();
@@ -103,7 +107,7 @@ export default function Chat() {
   const bottomRef = useRef<HTMLDivElement>(null);
   
   // View management
-  const [activeView, setActiveView] = useState<'chats' | 'calls' | 'lapsit' | 'personnel' | 'config'>('chats');
+  const [activeView, setActiveView] = useState<'chats' | 'calls' | 'lapsit' | 'personnel' | 'config' | 'admin'>(initialView);
   
   // Personnel state
   const [filterText, setFilterText] = useState("");
@@ -650,6 +654,12 @@ export default function Chat() {
   useEffect(() => {
     const handleUserStatus = (event: CustomEvent) => {
       const message = event.detail;
+      // Who is online, sent by the server after every reconnect
+      if (message?.type === 'presence_snapshot' && Array.isArray(message.payload?.online)) {
+        const online = new Set<number>(message.payload.online.map(Number));
+        setAllUsers(prev => prev.map(u => ({ ...u, status: online.has(u.id) ? 'online' : 'offline' })));
+        return;
+      }
       if (message?.type !== 'user_status' || !message.payload) return;
 
       const { userId, status } = message.payload;
@@ -663,6 +673,57 @@ export default function Chat() {
       window.removeEventListener('websocket-message', handleUserStatus as EventListener);
     };
   }, []);
+
+  // Unread messages over all chats, for the badge on the Chat menu (muted chats left out)
+  const totalUnread = Array.isArray(conversationsData)
+    ? conversationsData.reduce(
+        (sum: number, conv: any) => sum + (conv?.isMuted ? 0 : Number(conv?.unreadCount) || 0),
+        0,
+      )
+    : 0;
+  const unreadBadge = totalUnread > 0 && (
+    <span
+      className="absolute -top-1 -right-1 min-w-[20px] h-5 px-1 rounded-full bg-[#8d9c6b] text-black text-[11px] font-bold leading-5 text-center"
+      aria-label={`${totalUnread} pesan belum dibaca`}
+    >
+      {totalUnread > 99 ? '99+' : totalUnread}
+    </span>
+  );
+
+  // Requests from other sites to connect, waiting for this site's super admin (badge on Admin)
+  const isSuperAdmin = user?.role === 'super_admin';
+  const { data: pairRequestCount } = useQuery<{ incoming: number }>({
+    queryKey: ['/api/admin/federation/requests/pending-count'],
+    enabled: !!isSuperAdmin,
+    refetchInterval: 30000,
+  });
+  const pendingPairRequests = isSuperAdmin ? pairRequestCount?.incoming ?? 0 : 0;
+  const pairRequestBadge = pendingPairRequests > 0 && (
+    <span
+      className="absolute -top-1 -right-1 min-w-[20px] h-5 px-1 rounded-full bg-orange-500 text-black text-[11px] font-bold leading-5 text-center"
+      aria-label={`${pendingPairRequests} permintaan hubungan dari site lain`}
+    >
+      {pendingPairRequests}
+    </span>
+  );
+
+  // A site asks to connect: tell the super admin right away, wherever they are in the app
+  useEffect(() => {
+    if (!isSuperAdmin) return;
+    const onPairRequest = (event: CustomEvent) => {
+      const message = event.detail;
+      if (message?.type !== 'federation_pair_request') return;
+      const site = message.payload?.siteName || message.payload?.siteCode || 'Site lain';
+      queryClient.invalidateQueries({ queryKey: ['/api/admin/federation/requests/pending-count'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/admin/federation'] });
+      toast({
+        title: `${site} ingin terhubung`,
+        description: `Permintaan dari ${message.payload?.siteCode ?? 'site lain'}. Buka Admin → Federasi untuk menyetujui atau menolak.`,
+      });
+    };
+    window.addEventListener('websocket-message', onPairRequest as EventListener);
+    return () => window.removeEventListener('websocket-message', onPairRequest as EventListener);
+  }, [isSuperAdmin]);
 
   // Update chats state when React Query data changes
   useEffect(() => {
@@ -960,10 +1021,11 @@ export default function Chat() {
           'Accept': 'application/json'
         },
         credentials: 'include',
+        // Same body as the mobile app; the server adds the creator as group admin
         body: JSON.stringify({
           name: newGroupName,
           isGroup: true,
-          members: [user.id, ...selectedUserIds]
+          memberIds: [user.id, ...selectedUserIds]
         })
       });
       
@@ -997,8 +1059,9 @@ export default function Chat() {
         setNewGroupName("");
         setSelectedUserIds([]);
       } else {
-        console.error(`Failed to create group: ${response.status} ${response.statusText}`);
-        alert("Failed to create group. Please try again.");
+        const reason = await response.json().then((body) => body?.message).catch(() => null);
+        console.error(`Failed to create group: ${response.status} ${reason ?? response.statusText}`);
+        alert(`Gagal membuat grup${reason ? `: ${reason}` : '. Silakan coba lagi.'}`);
       }
     } catch (error) {
       console.error('Error creating group:', error);
@@ -1263,10 +1326,12 @@ export default function Chat() {
         <div className="hidden md:flex flex-col w-16 bg-[#1a1a1a] border-r border-[#333]">
           <div className="flex flex-col items-center space-y-6 mt-6">
             <button 
-              className={`p-3 rounded-lg ${activeView === 'chats' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
+              className={`relative p-3 rounded-lg ${activeView === 'chats' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
               onClick={handleShowChats}
+              title={totalUnread > 0 ? `Chat: ${totalUnread} pesan belum dibaca` : 'Chat'}
             >
               <MessageSquare className="h-6 w-6" />
+              {unreadBadge}
             </button>
             
             <button 
@@ -1300,11 +1365,12 @@ export default function Chat() {
             {/* Admin Button for Desktop */}
             {user && (user.role === 'admin' || user.role === 'super_admin') && (
               <button 
-                className="p-3 rounded-lg text-orange-400 hover:bg-[#2d2121]"
-                onClick={() => window.location.href = '/admin'}
-                title="Admin Dashboard"
+                className={`relative p-3 rounded-lg ${activeView === 'admin' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-orange-400 hover:bg-[#2d2121]'}`}
+                onClick={() => setActiveView('admin')}
+                title={pendingPairRequests > 0 ? `Admin Dashboard: ${pendingPairRequests} permintaan hubungan` : 'Admin Dashboard'}
               >
                 <Shield className="h-6 w-6" />
+                {pairRequestBadge}
               </button>
             )}
           </div>
@@ -1325,10 +1391,11 @@ export default function Chat() {
         <div className="md:hidden fixed bottom-0 left-0 right-0 bg-[#1a1a1a] border-t border-[#333] flex justify-around p-2 z-10">
           {menuConfig.menu_chat_enabled && (
             <button 
-              className={`p-3 rounded-lg ${activeView === 'chats' ? 'text-[#8d9c6b]' : 'text-gray-500'}`}
+              className={`relative p-3 rounded-lg ${activeView === 'chats' ? 'text-[#8d9c6b]' : 'text-gray-500'}`}
               onClick={handleShowChats}
             >
               <MessageSquare className="h-6 w-6" />
+              {unreadBadge}
             </button>
           )}
           
@@ -1371,17 +1438,23 @@ export default function Chat() {
           {/* Admin Menu - Show only for admin/super_admin */}
           {user && (user.role === 'admin' || user.role === 'super_admin') && (
             <button 
-              className={`p-3 rounded-lg text-orange-400 hover:text-orange-300`}
-              onClick={() => window.location.href = '/admin'}
+              className={`relative p-3 rounded-lg ${activeView === 'admin' ? 'text-[#8d9c6b]' : 'text-orange-400 hover:text-orange-300'}`}
+              onClick={() => setActiveView('admin')}
               title="Admin Dashboard"
             >
               <Shield className="h-6 w-6" />
+              {pairRequestBadge}
             </button>
           )}
         </div>
         
         {/* Main View Area */}
-        <div className="flex-1 flex flex-col bg-[#111]">
+        <div className="flex-1 min-w-0 flex flex-col bg-[#111]">
+          {activeView === 'admin' && user && (user.role === 'admin' || user.role === 'super_admin') && (
+            <div className="flex-1 min-h-0 overflow-auto pb-20 md:pb-0">
+              <Admin embedded />
+            </div>
+          )}
           {/* Chat View */}
           {activeView === 'chats' && (
             <>
@@ -1489,7 +1562,7 @@ export default function Chat() {
           {/* Call View */}
           {activeView === 'calls' && (
             <div className="h-full">
-              <CallHistory onBack={() => setActiveView('chats')} />
+              <CallHistory />
             </div>
           )}
           
@@ -1660,7 +1733,10 @@ export default function Chat() {
                             <div className="flex-1">
                               <div className="flex justify-between items-start mb-3">
                                 <div>
-                                  <h3 className="font-semibold text-[#8d9c6b]">{personnel.callsign || "Unnamed"}</h3>
+                                  <h3 className="font-semibold text-[#8d9c6b] flex items-center">
+                                    {personnel.callsign || "Unnamed"}
+                                    <SiteBadge siteCode={personnel.homeSite} className="ml-2" />
+                                  </h3>
                                   <p className="text-xs text-gray-400">
                                     {personnel.rank && <span className="mr-1">{personnel.rank}</span>}
                                     {personnel.firstName} {personnel.lastName}
@@ -1746,7 +1822,9 @@ export default function Chat() {
                     </div>
                   )}
                 </div>
-                
+
+                <SiteStatusPanel />
+
 
                 
 
@@ -1832,24 +1910,15 @@ export default function Chat() {
           <div className="mt-4 space-y-4">
             <div>
               <label className="text-sm mb-1 block">Pilih Personel</label>
-              <select 
-                className="w-full bg-[#262626] border border-[#333] rounded-md p-2 focus:border-[#8d9c6b] focus:ring-[#8d9c6b]"
-                value={selectedUserId || ""}
-                onChange={(e) => setSelectedUserId(Number(e.target.value))}
-              >
-                <option value="">Pilih personel...</option>
-                {allUsers
-                  .filter(u => u.id !== user?.id)
-                  .map(user => (
-                    <option key={user.id} value={user.id}>
-                      {/* Native <option> can't render a styled dot, so use a glyph:
-                          🟢 = online, ⚪ = offline */}
-                      {((user.status === 'online' || user.isOnline) ? '🟢 ' : '⚪ ')}
-                      {user.callsign || user.firstName || `User ${user.id}`}
-                    </option>
-                  ))
-                }
-              </select>
+              <PersonnelPicker
+                users={allUsers.filter(u => u.id !== user?.id)}
+                selectedIds={selectedUserId ? [selectedUserId] : []}
+                onToggle={(id) => setSelectedUserId(id)}
+                onConfirm={(id) => {
+                  if (!isCreatingChat) handleStartDirectChat(id);
+                }}
+                loading={isLoadingPersonnel}
+              />
             </div>
           </div>
           
@@ -1897,39 +1966,15 @@ export default function Chat() {
             
             <div>
               <label className="text-sm mb-1 block">Pilih Anggota</label>
-              <div className="max-h-40 overflow-y-auto bg-[#262626] border border-[#333] rounded-md p-2">
-                {allUsers
-                  .filter(u => u.id !== user?.id)
-                  .map(user => (
-                    <div key={user.id} className="flex items-center p-1">
-                      <input 
-                        type="checkbox" 
-                        id={`user-${user.id}`}
-                        className="mr-2"
-                        checked={selectedUserIds.includes(user.id)}
-                        onChange={(e) => {
-                          if (e.target.checked) {
-                            setSelectedUserIds(prev => [...prev, user.id]);
-                          } else {
-                            setSelectedUserIds(prev => prev.filter(id => id !== user.id));
-                          }
-                        }}
-                      />
-                      <label htmlFor={`user-${user.id}`} className="flex items-center">
-                        {/* Online indicator (green dot) for users currently online */}
-                        <span
-                          className={`mr-2 w-2.5 h-2.5 rounded-full inline-block ${
-                            (user.status === 'online' || user.isOnline)
-                              ? 'bg-green-500'
-                              : 'bg-gray-500'
-                          }`}
-                        />
-                        {user.callsign || user.firstName || `User ${user.id}`}
-                      </label>
-                    </div>
-                  ))
+              <PersonnelPicker
+                multiple
+                users={allUsers.filter(u => u.id !== user?.id)}
+                selectedIds={selectedUserIds}
+                onToggle={(id) =>
+                  setSelectedUserIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
                 }
-              </div>
+                loading={isLoadingPersonnel}
+              />
             </div>
           </div>
           

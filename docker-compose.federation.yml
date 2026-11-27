@@ -1,0 +1,105 @@
+# Two federated VCOMM sites on one network segment, for development and testing.
+#
+#   docker compose -f docker-compose.federation.yml up -d --build
+#
+#   Site S1: http://localhost:5101   (container IP 172.30.0.11)
+#   Site S2: http://localhost:5102   (container IP 172.30.0.12)
+#
+# Each site has its own database and only talks to the other through the federation API
+# (signed with the shared secret in federation/dev-peers.*.json). Every app container reaches
+# its own database as "postgres" through a per-site network alias, so docker-entrypoint.sh
+# works unchanged. Register a user on each site, then chat across sites.
+# The dev secret is for local testing only - generate a new one per pair of real sites.
+
+x-site-app: &site-app
+  build: .
+  image: vcomm-app:latest
+  restart: unless-stopped
+  volumes:
+    - ./federation:/app/federation:ro
+
+services:
+  s1-app:
+    <<: *site-app
+    container_name: vcomm-s1-app
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=postgresql://vcomm_user:vcomm_password@postgres:5432/vcomm_db?sslmode=disable
+      - SESSION_SECRET=dev-session-secret-s1
+      - HTTPS_ENABLED=false
+      - FEDERATION_ENABLED=true
+      - FEDERATION_SITE_CODE=S1
+      - FEDERATION_SITE_NAME=Site 1
+      - FEDERATION_PEERS_FILE=/app/federation/dev-peers.s1.json
+    ports:
+      - "5101:5000"
+    depends_on:
+      - s1-db
+    networks:
+      s1-internal: {}
+      federation:
+        ipv4_address: 172.30.0.11
+
+  s1-db:
+    image: postgres:15-alpine
+    container_name: vcomm-s1-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=vcomm_db
+      - POSTGRES_USER=vcomm_user
+      - POSTGRES_PASSWORD=vcomm_password
+    volumes:
+      - s1_postgres_data:/var/lib/postgresql/data
+    networks:
+      s1-internal:
+        aliases:
+          - postgres
+
+  s2-app:
+    <<: *site-app
+    container_name: vcomm-s2-app
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=postgresql://vcomm_user:vcomm_password@postgres:5432/vcomm_db?sslmode=disable
+      - SESSION_SECRET=dev-session-secret-s2
+      - HTTPS_ENABLED=false
+      - FEDERATION_ENABLED=true
+      - FEDERATION_SITE_CODE=S2
+      - FEDERATION_SITE_NAME=Site 2
+      - FEDERATION_PEERS_FILE=/app/federation/dev-peers.s2.json
+    ports:
+      - "5102:5000"
+    depends_on:
+      - s2-db
+    networks:
+      s2-internal: {}
+      federation:
+        ipv4_address: 172.30.0.12
+
+  s2-db:
+    image: postgres:15-alpine
+    container_name: vcomm-s2-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=vcomm_db
+      - POSTGRES_USER=vcomm_user
+      - POSTGRES_PASSWORD=vcomm_password
+    volumes:
+      - s2_postgres_data:/var/lib/postgresql/data
+    networks:
+      s2-internal:
+        aliases:
+          - postgres
+
+networks:
+  s1-internal: {}
+  s2-internal: {}
+  # Stands in for the inter-site network (VPN/Starlink): only the app containers join it
+  federation:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  s1_postgres_data:
+  s2_postgres_data:

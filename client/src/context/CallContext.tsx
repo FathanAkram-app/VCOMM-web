@@ -1,7 +1,9 @@
 import { createContext, useContext, useState, useEffect, ReactNode, useRef } from 'react';
 import { useLocation } from 'wouter';
 import { useAuth } from '@/hooks/useAuth';
-import { getIceServerConfig } from '../lib/webrtcConfig';
+import { getIceServerConfig, loadIceServers, clearIceServers } from '../lib/webrtcConfig';
+import { acquireCallMedia, releaseAllCallMedia, callMediaConstraints } from '../lib/callMedia';
+import { toast } from '@/hooks/use-toast';
 
 // 🚀 CENTRALIZED PROTECTED INTERVAL SYSTEM
 // Initialize global protected intervals set
@@ -168,6 +170,8 @@ interface CallContextType {
   ws: WebSocket | null;
   startCall: (peerUserId: number, peerName: string, callType: 'audio' | 'video') => void;
   startGroupCall: (groupId: number, groupName: string, callType: 'audio' | 'video') => void;
+  /** Joins a group call that is still running (rejoin after leaving it). */
+  joinGroupCall: (callId: string, groupId: number, groupName: string, callType: 'audio' | 'video') => Promise<void>;
   acceptCall: () => void;
   rejectCall: () => void;
   hangupCall: () => void;
@@ -185,8 +189,24 @@ export function CallProvider({ children }: { children: ReactNode }) {
   const [activeCall, setActiveCall] = useState<CallState | null>(null);
   const [incomingCall, setIncomingCall] = useState<CallState | null>(null);
   const [ws, setWs] = useState<WebSocket | null>(null);
+  // Bumped to open a new socket after the old one dropped (unstable link); see the effect below
+  const [wsReconnectKey, setWsReconnectKey] = useState(0);
+  const wsRetryRef = useRef(0);
+  // Last time this browser asked to join its group call again (it was no longer in the list)
+  const lastGroupRejoinRef = useRef(0);
   const [ringtoneAudio, setRingtoneAudio] = useState<HTMLAudioElement | null>(null);
   const [waitingToneInterval, setWaitingToneInterval] = useState<NodeJS.Timeout | null>(null);
+
+  // STUN/TURN of this site, loaded once logged in so a call can start right away
+  useEffect(() => {
+    if (!user?.id) {
+      clearIceServers();
+      return;
+    }
+    void loadIceServers();
+    const refresh = setInterval(() => void loadIceServers(), 30 * 60 * 1000);
+    return () => clearInterval(refresh);
+  }, [user?.id]);
   const [audioContext, setAudioContext] = useState<AudioContext | null>(null);
   
   // Add ref for pending participant updates
@@ -1141,9 +1161,13 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }
   }, []); // Only run once on mount
 
-  // Simple WebSocket connection - no reconnection, just stable connection
+  // WebSocket for calls and live events. When it drops (unstable link) a new one is opened after
+  // 1, 2, 4 ... up to 15 s; the server then sends who is online and the group call's participants.
   useEffect(() => {
     if (!user) return;
+    let closedOnPurpose = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let sendListener: ((event: CustomEvent) => void) | null = null;
 
     console.log('[CallContext] Creating stable WebSocket for calls...');
     
@@ -1153,6 +1177,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
 
     websocket.onopen = () => {
       console.log('[CallContext] WebSocket connected successfully for calls');
+      wsRetryRef.current = 0;
       setWs(websocket);
       
       // Set global WebSocket reference for GroupVideoCallSimple
@@ -1167,6 +1192,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
       };
       
       window.addEventListener('send-websocket-message', handleSendWebSocketMessage as EventListener);
+      sendListener = handleSendWebSocketMessage;
       
       // Authenticate user with WebSocket
       if (user?.id) {
@@ -1177,6 +1203,19 @@ export function CallProvider({ children }: { children: ReactNode }) {
           }
         }));
         console.log(`[CallContext] Authenticated user ${user.id} with WebSocket`);
+
+        // After a reconnect: ask for the group call's participants again. Joins and leaves sent
+        // while the link was down are lost; the answer also tells when this user is no longer in it.
+        const groupCall = activeCallRef.current;
+        if (groupCall?.isGroupCall && groupCall.callId) {
+          setTimeout(() => {
+            if (websocket.readyState !== WebSocket.OPEN) return;
+            websocket.send(JSON.stringify({
+              type: 'request_group_participants',
+              payload: { callId: groupCall.callId, groupId: groupCall.groupId },
+            }));
+          }, 500);
+        }
       }
       
       // Send any pending WebRTC offer
@@ -1260,9 +1299,10 @@ export function CallProvider({ children }: { children: ReactNode }) {
           console.log('[CallContext] 🔥 Multiple custom events dispatched successfully');
         }
         
-        // Handle user status updates
-        if (message.type === 'user_status') {
-          console.log('[CallContext] Received user status update:', message.payload);
+        // Personnel presence, link status to other sites, status of the user's own messages, and
+        // requests from other sites to connect (super admins)
+        if (message.type === 'user_status' || message.type === 'presence_snapshot' || message.type === 'site_status'
+          || message.type === 'message_status' || message.type === 'federation_pair_request') {
           window.dispatchEvent(new CustomEvent('websocket-message', {
             detail: message
           }));
@@ -1287,6 +1327,11 @@ export function CallProvider({ children }: { children: ReactNode }) {
             break;
           case 'call_rejected':
             handleCallRejected(message.payload || message);
+            break;
+          case 'call_failed':
+          case 'call_missed':
+          case 'call_progress':
+            handleCallOutcome(message.type, message.payload || message);
             break;
           case 'call_ended':
             handleCallEnded(message.payload || message);
@@ -1391,10 +1436,31 @@ export function CallProvider({ children }: { children: ReactNode }) {
               detail: message.payload || message
             }));
             break;
-          case 'group_call_initiated':
+          case 'group_call_initiated': {
             console.log('[CallContext] Group call initiated confirmation:', message.payload);
-            // Optional: Show success message to initiator
+            // The group already had a call running: the server put us in that one and answers with
+            // its id. Use it, or leaving and "call ended" would name a call the server never had.
+            const initiated = message.payload || {};
+            const current = activeCallRef.current;
+            if (
+              current?.isGroupCall && initiated.callId &&
+              String(initiated.callId) !== String(current.callId) &&
+              (String(initiated.originalCallId) === String(current.callId) ||
+                (initiated.groupId != null && Number(initiated.groupId) === Number(current.groupId)))
+            ) {
+              const adopted = { ...current, callId: initiated.callId };
+              activeCallRef.current = adopted;
+              setActiveCall(adopted);
+              try {
+                const stored = JSON.parse(localStorage.getItem('activeGroupCall') || 'null');
+                if (stored) localStorage.setItem('activeGroupCall', JSON.stringify({ ...stored, callId: initiated.callId }));
+              } catch {
+                // nothing stored
+              }
+              console.log('[CallContext] Joined the running group call', initiated.callId);
+            }
             break;
+          }
           case 'group_call_no_participants':
             console.log('[CallContext] No participants available for group call:', message.payload);
             alert(message.payload?.message || 'Tidak ada anggota grup yang online saat ini.');
@@ -1415,19 +1481,30 @@ export function CallProvider({ children }: { children: ReactNode }) {
     websocket.onclose = () => {
       console.log('[CallContext] WebSocket disconnected');
       setWs(null);
+      if (sendListener) {
+        window.removeEventListener('send-websocket-message', sendListener as EventListener);
+        sendListener = null;
+      }
+      if (closedOnPurpose) return;
+      const delay = Math.min(15000, 1000 * 2 ** wsRetryRef.current);
+      wsRetryRef.current += 1;
+      console.log(`[CallContext] Reconnecting WebSocket in ${delay} ms`);
+      reconnectTimer = setTimeout(() => setWsReconnectKey((key) => key + 1), delay);
     };
 
     websocket.onerror = (error) => {
       console.error('[CallContext] WebSocket error:', error);
-      setWs(null);
     };
 
     return () => {
+      closedOnPurpose = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (sendListener) window.removeEventListener('send-websocket-message', sendListener as EventListener);
       if (websocket.readyState === WebSocket.OPEN || websocket.readyState === WebSocket.CONNECTING) {
         websocket.close();
       }
     };
-  }, [user]);
+  }, [user, wsReconnectKey]);
 
   const handleIncomingCall = (message: any) => {
     console.log('[CallContext] Incoming call from:', message.fromUserName);
@@ -1954,7 +2031,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
           }
         };
         
-        localStream = await navigator.mediaDevices.getUserMedia(constraints);
+        localStream = await acquireCallMedia(constraints);
         console.log('[CallContext] ✅ Pre-created video+audio stream for incoming group call');
         
         // Ensure video track is enabled
@@ -2014,40 +2091,56 @@ export function CallProvider({ children }: { children: ReactNode }) {
 
   const handleGroupCallEnded = (message: any) => {
     console.log('[CallContext] Group call ended:', message);
-    
-    // Stop ringtone
-    if (ringtoneAudio) {
-      ringtoneAudio.pause();
-      ringtoneAudio.currentTime = 0;
-    }
 
-    // Clean up active call if it matches
-    if (activeCall && activeCall.callId === message.payload.callId) {
-      if (activeCall.localStream) {
-        activeCall.localStream.getTracks().forEach(track => track.stop());
-      }
+    // Callers pass either the whole message or its payload. This runs from the WebSocket handler,
+    // which was set up once: the activeCall/incomingCall state it closes over is stale, so the
+    // refs are the truth. (Reading message.payload.callId on a payload used to throw here, so the
+    // last person left in a call never had it closed and kept the camera on.)
+    const endedPayload = message?.payload ?? message ?? {};
+    const endedCallId = String(endedPayload.callId ?? '');
+    const inGroupCall = activeCallRef.current;
+    const ringing = incomingCallRef.current;
+
+    if (inGroupCall?.isGroupCall && String(inGroupCall.callId) === endedCallId) {
+      // Why the call closed, for whoever was in it (same texts as the mobile app)
+      const GROUP_END_NOTICES: Record<string, string> = {
+        site_unreachable: 'Site pemilik grup tidak terhubung',
+        no_answer: 'Tidak ada yang menjawab',
+        all_declined: 'Semua anggota menolak panggilan',
+        everyone_left: 'Semua peserta sudah keluar',
+      };
+      const notice = GROUP_END_NOTICES[endedPayload.reason];
+      if (notice) toast({ description: endedPayload.message || notice });
+
+      stopAllRingtones();
+      stopWaitingTone();
+      // The call screen tears down its peer connections; then every camera/mic stream goes off
+      window.dispatchEvent(new CustomEvent('group-call-ended', { detail: { callId: endedCallId } }));
+      inGroupCall.localStream?.getTracks().forEach(track => track.stop());
+      inGroupCall.peerConnection?.close();
+      releaseAllCallMedia();
+      activeCallRef.current = null;
       setActiveCall(null);
+      localStorage.removeItem('activeGroupCall');
+      localStorage.removeItem('pendingParticipantUpdate');
       setLocation('/chat');
     }
 
-    // Clean up incoming call if it matches, but only if call was in progress
-    // Don't clear incoming call modal if user hasn't responded yet
-    if (incomingCall?.callId === message.payload.callId) {
-      console.log('[CallContext] Group call ended - checking if should clear incoming call modal');
-      console.log('[CallContext] Incoming call status:', incomingCall.status);
-      
-      // Only clear if call was actually in progress (accepted), not just ringing
-      if (incomingCall.status !== 'ringing') {
-        console.log('[CallContext] Clearing incoming call modal because call was in progress');
-        setIncomingCall(null);
-      } else {
-        console.log('[CallContext] Keeping incoming call modal because call was only ringing (not accepted yet)');
-      }
+    // The call is over, so there is nothing left to answer: stop ringing and close the invite
+    if (ringing && String(ringing.callId) === endedCallId) {
+      stopAllRingtones();
+      ringing.localStream?.getTracks().forEach(track => track.stop());
+      incomingCallRef.current = null;
+      setIncomingCall(null);
+      if (!activeCallRef.current) releaseAllCallMedia();
     }
 
-    // Clear localStorage when group call ends
-    localStorage.removeItem('activeGroupCall');
-    console.log('[CallContext] Cleared group call data from localStorage');
+    try {
+      const stored = JSON.parse(localStorage.getItem('activeGroupCall') || 'null');
+      if (stored && String(stored.callId) === endedCallId) localStorage.removeItem('activeGroupCall');
+    } catch {
+      localStorage.removeItem('activeGroupCall');
+    }
   };
 
   const handleGroupCallRejected = (message: any) => {
@@ -2233,6 +2326,30 @@ export function CallProvider({ children }: { children: ReactNode }) {
 
       if (callIdMatches || groupIdMatches) {
         console.log('[CallContext] Group IDs match, updating participants:', participants);
+
+        // A full list from the server is the truth. Whoever is missing from it left (a leave this
+        // browser missed while its link was down): their connection and tile are dropped. When
+        // this user is missing, the server dropped it from the call: join again.
+        if (fullSync && Array.isArray(participants)) {
+          const listed = new Set(participants.map((p: any) => Number(typeof p === 'object' ? p?.userId : p)));
+          for (const p of groupCallToUpdate.participants ?? []) {
+            const id = Number((p as any)?.userId ?? p);
+            if (id && id !== Number(user?.id) && !listed.has(id)) {
+              console.log('[CallContext] Participant', id, 'is no longer in the call (full list)');
+              window.dispatchEvent(new CustomEvent('group-participant-left', { detail: { callId, userId: id } }));
+            }
+          }
+          const socket = (window as any).__callWebSocket as WebSocket | undefined;
+          if (user?.id && !listed.has(Number(user.id)) && Date.now() - lastGroupRejoinRef.current > 15000
+            && socket?.readyState === WebSocket.OPEN) {
+            lastGroupRejoinRef.current = Date.now();
+            console.log('[CallContext] This user is not in the call anymore: joining again');
+            socket.send(JSON.stringify({
+              type: 'join_group_call',
+              payload: { callId, groupId: groupCallToUpdate.groupId },
+            }));
+          }
+        }
         
         // 🔥 ENHANCED: Handle detailed participant data for new members
         let processedParticipants = participants;
@@ -2543,6 +2660,52 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }, 3000); // Wait 3 seconds to show the message
   };
 
+  /**
+   * 1:1 call outcomes the server reports with a reason (same texts as the mobile app):
+   * call_failed (site unreachable, busy...), call_missed (ring time over), call_progress
+   * (still ringing, but the other person is offline).
+   */
+  const handleCallOutcome = (type: string, payload: any) => {
+    const callId = payload?.callId;
+    const reason = payload?.reason;
+
+    // A missed call replayed after reconnecting: just tell, the call is long gone
+    if (type === 'call_missed' && reason === 'offline' && payload?.fromUserName) {
+      toast({ description: `Panggilan tak terjawab dari ${payload.fromUserName}` });
+      return;
+    }
+
+    const active = activeCallRef.current || activeCall;
+    const incoming = incomingCallRef.current || incomingCall;
+    const isActive = !!active && !active.isGroupCall && String(active.callId) === String(callId);
+    const isIncoming = !!incoming && String(incoming.callId) === String(callId);
+    if (!isActive && !isIncoming) return;
+
+    if (type === 'call_progress') {
+      if (payload?.state === 'callee_offline') {
+        toast({ description: payload.message || 'Personil sedang offline' });
+      }
+      return;
+    }
+
+    let description: string;
+    if (type === 'call_failed') {
+      if (reason === 'site_unreachable') description = payload.message || 'Site personil tidak terhubung';
+      else if (reason === 'busy' || reason === 'user_busy') description = payload.message || 'Personil sedang dalam panggilan lain';
+      else description = payload.message || 'Panggilan gagal';
+    } else if (isIncoming && !isActive) {
+      description = payload?.fromUserName ? `Panggilan tak terjawab dari ${payload.fromUserName}` : 'Panggilan tak terjawab';
+    } else if (reason === 'callee_offline') {
+      description = payload.message || 'Personil offline, panggilan tidak tersambung';
+    } else {
+      description = 'Panggilan tidak dijawab';
+    }
+    toast({ description, variant: type === 'call_failed' ? 'destructive' : undefined });
+
+    // Same teardown as when the other side hangs up
+    handleCallEnded({ callId });
+  };
+
   const handleCallEnded = (message: any) => {
     console.log('[CallContext] ❌ Call ended unexpectedly, payload:', message);
     console.log('[CallContext] Current activeCall status:', activeCall?.status);
@@ -2658,7 +2821,9 @@ export function CallProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      // Clear active call
+      // Clear active call; camera and microphone off, whichever screen opened them
+      releaseAllCallMedia();
+      activeCallRef.current = null;
       setActiveCall(null);
       console.log('[CallContext] ✅ Active call cleared');
       
@@ -2679,7 +2844,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
       // 🚀 No active call: navigate back to chat if the user is stuck on a call page
       // (handles the case where call state was already cleared).
       const actualCurrentPath = window.location.pathname;
-      if (actualCurrentPath === '/video-call' || actualCurrentPath === '/audio-call' || actualCurrentPath === '/group-call') {
+      if (actualCurrentPath === '/video-call' || actualCurrentPath === '/audio-call' || actualCurrentPath === '/group-call' || actualCurrentPath === '/group-video-call') {
         console.log('[CallContext] 🔄 NAVIGATION: Auto-navigating back to chat from call page (no active call)');
         setLocation('/chat');
       } else {
@@ -3146,21 +3311,21 @@ export function CallProvider({ children }: { children: ReactNode }) {
       console.log('[CallContext] Device info:', { isMobile, isHTTPS, hasMediaDevices });
       
       // Try to get media stream with better error handling
-      const localStream = await navigator.mediaDevices.getUserMedia(constraints).catch(async (error) => {
+      const localStream = await acquireCallMedia(constraints).catch(async (error) => {
         console.error('[CallContext] Failed with optimized constraints, trying fallback:', error);
         
         // First fallback - very basic video constraints
         if (callType === 'video') {
           try {
             console.log('[CallContext] 📱 Mobile video fallback 1: basic constraints');
-            return await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            return await acquireCallMedia({ audio: true, video: true });
           } catch (error2) {
             console.error('[CallContext] 📱 Mobile video fallback 1 failed:', error2);
             
             // Second fallback - try rear camera
             try {
               console.log('[CallContext] 📱 Mobile video fallback 2: rear camera');
-              return await navigator.mediaDevices.getUserMedia({ 
+              return await acquireCallMedia({ 
                 audio: true, 
                 video: { facingMode: 'environment' }
               });
@@ -3169,12 +3334,12 @@ export function CallProvider({ children }: { children: ReactNode }) {
               
               // Final fallback - audio only for video calls
               console.log('[CallContext] 📱 Mobile video fallback 3: audio only');
-              return await navigator.mediaDevices.getUserMedia({ audio: true });
+              return await acquireCallMedia({ audio: true });
             }
           }
         } else {
           // Audio call fallback
-          return await navigator.mediaDevices.getUserMedia({ audio: true });
+          return await acquireCallMedia({ audio: true });
         }
       });
       console.log('[CallContext] ✅ Successfully got media stream:', {
@@ -3380,7 +3545,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
       }
 
       console.log('[CallContext] Requesting media permissions for mobile (accept call)...');
-      const localStream = await navigator.mediaDevices.getUserMedia(constraints);
+      const localStream = await acquireCallMedia(constraints);
       console.log('[CallContext] Got local media stream for incoming call');
 
       // Use existing peerConnection from incomingCall (already setup)
@@ -3652,14 +3817,21 @@ export function CallProvider({ children }: { children: ReactNode }) {
       (window as any).__pendingRemoteStream = null;
     }
 
+    // A video invite opened the camera while ringing: off again (unless another call runs)
+    incomingCall?.localStream?.getTracks().forEach(track => track.stop());
+    if (!activeCallRef.current) releaseAllCallMedia();
+
     // Clear the incoming call state
+    incomingCallRef.current = null;
     setIncomingCall(null);
     console.log('[CallContext] ✅ Incoming call cleared after rejection');
   };
 
   const hangupCall = () => {
     console.log('[CallContext] Hanging up call - start');
-    
+    // Also called from WebSocket handlers, whose activeCall state is stale: the ref is current
+    const hangupTarget = activeCallRef.current ?? activeCall;
+
     // FORCE STOP ALL WAITING TONES AND RINGTONES IMMEDIATELY
     console.log('[CallContext] FORCE STOPPING ALL RINGTONES - hangup call');
     stopAllRingtones();
@@ -3712,9 +3884,9 @@ export function CallProvider({ children }: { children: ReactNode }) {
     
     try {
       // Stop local media stream safely
-      if (activeCall?.localStream) {
+      if (hangupTarget?.localStream) {
         console.log('[CallContext] Stopping local media tracks');
-        activeCall.localStream.getTracks().forEach(track => {
+        hangupTarget.localStream.getTracks().forEach(track => {
           try {
             track.stop();
             console.log('[CallContext] Stopped local track:', track.kind);
@@ -3725,9 +3897,9 @@ export function CallProvider({ children }: { children: ReactNode }) {
       }
 
       // Clean up all remote audio elements for group calls
-      if (activeCall?.isGroupCall && activeCall?.participants) {
+      if (hangupTarget?.isGroupCall && hangupTarget?.participants) {
         console.log('[CallContext] Cleaning up group call audio elements');
-        activeCall.participants.forEach(participant => {
+        hangupTarget.participants.forEach(participant => {
           const audioElement = document.getElementById(`groupAudio-${participant.userId}`);
           if (audioElement) {
             try {
@@ -3809,18 +3981,18 @@ export function CallProvider({ children }: { children: ReactNode }) {
       });
 
       // Send call end message safely
-      if (ws && ws.readyState === WebSocket.OPEN && activeCall && user) {
+      if (ws && ws.readyState === WebSocket.OPEN && hangupTarget && user) {
         try {
           // Check if it's a group call
-          if (activeCall.isGroupCall) {
-            console.log('[CallContext] Ending group call:', activeCall.callId);
+          if (hangupTarget.isGroupCall) {
+            console.log('[CallContext] Ending group call:', hangupTarget.callId);
             ws.send(JSON.stringify({
               type: 'end_call',
               payload: {
-                callId: activeCall.callId,
+                callId: hangupTarget.callId,
                 fromUserId: user.id,
                 isGroupCall: true,
-                groupId: activeCall.groupId
+                groupId: hangupTarget.groupId
               }
             }));
           } else {
@@ -3828,8 +4000,8 @@ export function CallProvider({ children }: { children: ReactNode }) {
             ws.send(JSON.stringify({
               type: 'end_call',
               payload: {
-                callId: activeCall.callId,
-                toUserId: activeCall.peerUserId,
+                callId: hangupTarget.callId,
+                toUserId: hangupTarget.peerUserId,
                 fromUserId: user.id,
               }
             }));
@@ -3840,32 +4012,32 @@ export function CallProvider({ children }: { children: ReactNode }) {
       }
 
       // Clear call state and navigate back to chat
+      if (hangupTarget?.isGroupCall) {
+        window.dispatchEvent(new CustomEvent('group-call-ended', { detail: { callId: hangupTarget.callId } }));
+        localStorage.removeItem('activeGroupCall');
+        localStorage.removeItem('pendingParticipantUpdate');
+      }
+      hangupTarget?.peerConnection?.close();
+      activeCallRef.current = null;
+      incomingCallRef.current = null;
       setActiveCall(null);
       setRemoteAudioStream(null);
       remoteStreamRef.current = null;
       setIncomingCall(null);
-      
-      // Additional cleanup - request browser to release all media devices
-      setTimeout(() => {
-        try {
-          // Force stop all active media tracks by accessing global MediaStreamTrack objects
-          if (window.navigator?.mediaDevices) {
-            console.log('[CallContext] Requesting media device cleanup');
-          }
-        } catch (err) {
-          console.warn('[CallContext] Media device cleanup warning:', err);
-        }
-      }, 200);
-      
+
       setLocation('/chat');
-      
+
       console.log('[CallContext] Call ended successfully, all audio streams stopped, navigated back to chat');
-      
+
     } catch (error) {
       console.error('[CallContext] Error during hangup:', error);
       // Still clear the call state even if there's an error
+      activeCallRef.current = null;
       setActiveCall(null);
       setLocation('/chat');
+    } finally {
+      // Camera and microphone off, whichever screen opened them
+      releaseAllCallMedia();
     }
   };
 
@@ -4137,7 +4309,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
         try {
           console.log(`[CallContext] Trying camera switch strategy ${index + 1} for ${isMobileRearCamera ? 'rear' : 'front'} camera:`, strategy);
           
-          newVideoStream = await navigator.mediaDevices.getUserMedia(strategy);
+          newVideoStream = await acquireCallMedia(strategy);
           newVideoTrack = newVideoStream.getVideoTracks()[0];
           console.log(`[CallContext] Strategy ${index + 1} SUCCESS! Got video track:`, newVideoTrack.id);
           
@@ -4247,26 +4419,20 @@ export function CallProvider({ children }: { children: ReactNode }) {
         throw new Error('Media devices not supported');
       }
 
-      // Full audio and video enabled from start for group calls
-      const constraints = {
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          sampleRate: 48000,
-          channelCount: 1
-        },
-        video: {
-          width: { ideal: 640, max: 1280 },
-          height: { ideal: 480, max: 720 },
-          frameRate: { ideal: 24, max: 30 },
-          facingMode: 'user' // Front camera for group calls
-        }
-      };
+      const previousCall = activeCallRef.current;
+      if (previousCall?.isGroupCall && Number(previousCall.groupId) === Number(groupId)) {
+        toast({ description: 'Anda sudah berada di panggilan grup ini.' });
+        return;
+      }
+      // Another call is still open: it ends first (hangupCall also turns its media off)
+      if (previousCall) hangupCall();
+      // Any camera/mic still open now is a leftover of an earlier call
+      releaseAllCallMedia();
 
-      console.log('[CallContext] Requesting full media permissions for group call (audio + video enabled)...');
-      const localStream = await navigator.mediaDevices.getUserMedia(constraints);
-      console.log('[CallContext] Got audio and video stream for group call - full media enabled from start');
+      // Audio call: microphone only. (Asking for the camera too made an audio call fail while
+      // the camera was still held by an earlier video call.)
+      console.log(`[CallContext] Requesting media for ${callType} group call...`);
+      const localStream = await acquireCallMedia(callMediaConstraints(callType));
 
       const callId = `group_call_${Date.now()}_${groupId}_${user.id}`;
 
@@ -4467,13 +4633,22 @@ export function CallProvider({ children }: { children: ReactNode }) {
         throw new Error('User not authenticated or WebSocket not connected');
       }
 
+      const previousCall = activeCallRef.current;
+      if (previousCall?.isGroupCall && String(previousCall.callId) === String(callId)) {
+        console.log('[CallContext] Already in group call', callId);
+        return;
+      }
+      // Another call is still open: it ends first (hangupCall also turns its media off)
+      if (previousCall) hangupCall();
+
       // Try to reuse existing stream from incoming call if available, otherwise create new one
       let localStream: MediaStream;
-      
-      if (incomingCall?.localStream) {
+      const invite = incomingCall ?? incomingCallRef.current;
+
+      if (invite?.localStream && String(invite.callId) === String(callId) && invite.localStream.active) {
         console.log('[CallContext] Reusing existing stream from incoming call - preserving video state');
-        localStream = incomingCall.localStream;
-        
+        localStream = invite.localStream;
+
         // Ensure video track is enabled if it exists
         const videoTrack = localStream.getVideoTracks()[0];
         if (videoTrack) {
@@ -4481,26 +4656,10 @@ export function CallProvider({ children }: { children: ReactNode }) {
           console.log('[CallContext] ✅ Video track enabled from existing stream for group call');
         }
       } else {
-        // Create new stream with full media enabled
-        const constraints = {
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            sampleRate: 48000,
-            channelCount: 1
-          },
-          video: {
-            width: { ideal: 640, max: 1280 },
-            height: { ideal: 480, max: 720 },
-            frameRate: { ideal: 24, max: 30 },
-            facingMode: 'user' // Front camera for group calls
-          }
-        };
-
-        console.log('[CallContext] Creating new stream for joining group call (audio + video enabled)...');
-        localStream = await navigator.mediaDevices.getUserMedia(constraints);
-        console.log('[CallContext] Got new audio and video stream for joining group call - full media enabled from start');
+        // Leftover camera/mic of an earlier call off first, then microphone (+ camera for video)
+        releaseAllCallMedia();
+        console.log(`[CallContext] Creating new stream for joining ${callType} group call...`);
+        localStream = await acquireCallMedia(callMediaConstraints(callType));
       }
 
       // Enhanced RTCPeerConnection for joining group calls
@@ -4743,6 +4902,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
       ws,
       startCall,
       startGroupCall,
+      joinGroupCall,
       acceptCall,
       rejectCall,
       hangupCall,

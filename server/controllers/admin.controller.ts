@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { AdminService } from '../services/admin.service';
+import { AdminActionError, AdminService } from '../services/admin.service';
 
 export class AdminController {
   constructor(private adminService: AdminService) {}
@@ -145,6 +145,7 @@ export class AdminController {
       const user = await this.adminService.updateUserRole(parseInt(id), role, adminId, req);
       return res.json(user);
     } catch (error) {
+      if (error instanceof AdminActionError) return res.status(error.status).json({ message: error.message });
       console.error('Error updating user role:', error);
       return res.status(500).json({ message: 'Failed to update user role' });
     }
@@ -158,6 +159,7 @@ export class AdminController {
       const user = await this.adminService.updateUserStatus(parseInt(id), status, adminId, req);
       return res.json(user);
     } catch (error) {
+      if (error instanceof AdminActionError) return res.status(error.status).json({ message: error.message });
       console.error('Error updating user status:', error);
       return res.status(500).json({ message: 'Failed to update user status' });
     }
@@ -170,6 +172,7 @@ export class AdminController {
       await this.adminService.deleteUser(parseInt(id), adminId, req);
       return res.json({ message: 'User deleted successfully' });
     } catch (error) {
+      if (error instanceof AdminActionError) return res.status(error.status).json({ message: error.message });
       console.error('Error deleting user:', error);
       return res.status(500).json({ message: 'Failed to delete user' });
     }

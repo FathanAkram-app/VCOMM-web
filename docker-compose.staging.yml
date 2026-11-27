@@ -5,11 +5,31 @@ services:
   vcomm-app:
     image: vcomm-backend:latest
     container_name: vcomm-messenger-staging
+    # Container logs are capped (Docker keeps them forever by default and the disk filled up)
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     restart: unless-stopped
     environment:
       - NODE_ENV=staging
       - DATABASE_URL=postgresql://postgres:ASDqwe%21%40%23@host.docker.internal:5432/vcomm
       - SESSION_SECRET=${SESSION_SECRET:-change-this-secret-in-staging}
+      # STUN/TURN for calls: same secret as coturn; host defaults to the address clients use
+      - TURN_SECRET=${TURN_SECRET:?TURN_SECRET must be set (same value for vcomm-app and coturn)}
+      - TURN_PUBLIC_HOST=${TURN_PUBLIC_HOST:-}
+      # Site-to-site federation (FEDERATION.md); off unless this site sets it in .env
+      - FEDERATION_ENABLED=${FEDERATION_ENABLED:-false}
+      - FEDERATION_SITE_CODE=${FEDERATION_SITE_CODE:-}
+      - FEDERATION_SITE_NAME=${FEDERATION_SITE_NAME:-}
+      - FEDERATION_PUBLIC_URL=${FEDERATION_PUBLIC_URL:-}
+      # Master IP registry: list of sites in Admin -> Federasi, e.g. http://blm.id:3003/api/v1
+      - FEDERATION_REGISTRY_URL=${FEDERATION_REGISTRY_URL:-}
+      - FEDERATION_REGISTRY_APP=${FEDERATION_REGISTRY_APP:-chat}
+      - FEDERATION_AUTO_INTRODUCE=${FEDERATION_AUTO_INTRODUCE:-true}
+      # First super admin of this server when it has none (NRP of a local account)
+      - BOOTSTRAP_SUPER_ADMIN_NRP=${BOOTSTRAP_SUPER_ADMIN_NRP:-}
       - HTTPS_ENABLED=false
       - PORT=5000
       - HOST=0.0.0.0
@@ -40,17 +60,27 @@ services:
   coturn:
     image: coturn/coturn:latest
     container_name: vcomm-coturn-staging
+    # Container logs are capped (Docker keeps them forever by default and the disk filled up)
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     restart: unless-stopped
-    ports:
-      - "3478:3478"
-      - "3478:3478/udp"
-      - "49152-49200:49152-49200/udp"
+    # Host network: coturn relays on 49152-65535 (turnserver.conf); publishing that range through
+    # Docker is impractical, and the old 49152-49200 mapping cut off most relay ports
+    network_mode: host
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
       - coturn_logs:/var/log/turnserver
-    command: ["-c", "/etc/coturn/turnserver.conf"]
-    networks:
-      - vcomm-network
+    # Secret and this site's IP come from the environment (.env): TURN_SECRET must match the app's,
+    # TURN_EXTERNAL_IP is this site's IP that devices and other sites' TURN servers reach
+    environment:
+      - TURN_SECRET=${TURN_SECRET:?TURN_SECRET must be set (same value for vcomm-app and coturn)}
+      - TURN_EXTERNAL_IP=${TURN_EXTERNAL_IP:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - exec turnserver -c /etc/coturn/turnserver.conf --static-auth-secret="$$TURN_SECRET" $${TURN_EXTERNAL_IP:+--external-ip=$$TURN_EXTERNAL_IP --relay-ip=$$TURN_EXTERNAL_IP}
 
 volumes:
   redis_data:

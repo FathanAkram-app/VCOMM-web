@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Phone, Video, Users, Clock, Calendar, ArrowLeft, PhoneCall, VideoIcon, PhoneOff, Trash2, MoreVertical, RefreshCw } from 'lucide-react';
+import { Phone, Video, Users, Clock, Calendar, PhoneCall, VideoIcon, PhoneOff, Trash2, MoreVertical, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -9,10 +9,6 @@ import { id } from 'date-fns/locale';
 import { apiRequest } from '@/lib/queryClient';
 import { useCall } from '@/hooks/useCall';
 import { useToast } from '@/hooks/use-toast';
-
-interface CallHistoryProps {
-  onBack: () => void;
-}
 
 interface CallHistoryItem {
   id: number;
@@ -31,7 +27,7 @@ interface CallHistoryItem {
   participantNames?: string[];
 }
 
-export default function CallHistory({ onBack }: CallHistoryProps) {
+export default function CallHistory() {
   const { user } = useAuth();
   const { startCall, startGroupCall } = useCall();
   const queryClient = useQueryClient();
@@ -247,20 +243,7 @@ export default function CallHistory({ onBack }: CallHistoryProps) {
     <div className="h-full flex flex-col bg-[#111] text-white">
       {/* Header */}
       <div className="flex items-center justify-between p-4 border-b border-[#333]">
-        <div className="flex items-center">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={onBack}
-            className="mr-3 text-white hover:bg-[#262626]"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </Button>
-          <div className="flex items-center">
-            <PhoneCall className="w-6 h-6 mr-2 text-[#8d9c6b]" />
-            <h1 className="text-xl font-semibold">Riwayat Panggilan</h1>
-          </div>
-        </div>
+        <h1 className="text-xl font-semibold text-[#8d9c6b]">Riwayat Panggilan</h1>
         <Button
           variant="ghost"
           size="sm"

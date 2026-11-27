@@ -1,7 +1,15 @@
 import { IStorage } from '../storage';
 import { User } from '@shared/schema';
 
+/** Presence of a user from another site (null for local users). */
+export type RemotePresenceProvider = (user: User) => { status: 'online' | 'offline'; siteStatus: string } | null;
+
+/** User as returned to clients: never includes the password hash. */
+export type PublicUser = Omit<User, 'password'> & { siteStatus?: string };
+
 export class UsersService {
+  private getRemotePresence?: RemotePresenceProvider;
+
   constructor(
     private storage: IStorage,
     private getClients?: () => Map<number, Map<string, any>>
@@ -11,9 +19,16 @@ export class UsersService {
     this.getClients = getClients;
   }
 
-  async getAllUsers(): Promise<User[]> {
+  setRemotePresenceProvider(provider: RemotePresenceProvider) {
+    this.getRemotePresence = provider;
+  }
+
+  async getAllUsers(): Promise<PublicUser[]> {
     const users = await this.storage.getAllUsers();
-    return users.map(user => this.enrichUserWithStatus(user));
+    return users.map(user => {
+      const { password: _password, ...publicUser } = this.enrichUserWithStatus(user);
+      return publicUser;
+    });
   }
 
   async getUserById(userId: number): Promise<User | undefined> {
@@ -21,7 +36,10 @@ export class UsersService {
     return user ? this.enrichUserWithStatus(user) : undefined;
   }
 
-  private enrichUserWithStatus(user: User): User {
+  private enrichUserWithStatus(user: User): User & { siteStatus?: string } {
+    const remote = this.getRemotePresence?.(user);
+    if (remote) return { ...user, status: remote.status, siteStatus: remote.siteStatus };
+
     if (!this.getClients) return user;
 
     const userClients = this.getClients().get(user.id);
@@ -56,7 +74,9 @@ export class UsersService {
       callsign: enrichedUser.callsign,
       fullName: enrichedUser.fullName,
       rank: enrichedUser.rank,
-      status: enrichedUser.status
+      status: enrichedUser.status,
+      homeSite: enrichedUser.homeSite,
+      siteStatus: enrichedUser.siteStatus
     };
   }
 }

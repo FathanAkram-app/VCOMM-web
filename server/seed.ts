@@ -1,5 +1,12 @@
+import bcrypt from "bcryptjs";
+import { and, eq, isNull } from "drizzle-orm";
 import { db } from "./db";
-import { militaryBranches, militaryRanks } from "../shared/schema";
+import { militaryBranches, militaryRanks, users } from "../shared/schema";
+
+const DEFAULT_ADMIN_NRP = process.env.DEFAULT_ADMIN_NRP?.trim() || "99999999";
+const DEFAULT_ADMIN_PASSWORD = process.env.DEFAULT_ADMIN_PASSWORD || "admin123!!";
+const DEFAULT_ADMIN_CALLSIGN = process.env.DEFAULT_ADMIN_CALLSIGN?.trim() || "SUPERADMIN";
+const DEFAULT_ADMIN_FULL_NAME = process.env.DEFAULT_ADMIN_FULL_NAME?.trim() || "Super Admin";
 
 async function seed() {
   console.log("🌱 Starting database seeding...");
@@ -168,11 +175,54 @@ async function seed() {
       .returning();
     console.log(`✅ Inserted ${polriRanks.length} POLRI ranks`);
 
+    await seedDefaultSuperAdmin();
+
     console.log("✨ Database seeding completed successfully!");
   } catch (error) {
     console.error("❌ Error seeding database:", error);
     throw error;
   }
+}
+
+/**
+ * Ensures every server running this image has a built-in super_admin account so
+ * Admin -> Federasi works out of the box without manual SQL.
+ */
+async function seedDefaultSuperAdmin(): Promise<void> {
+  if (process.env.SEED_DEFAULT_ADMIN === "false") {
+    console.log("ℹ️  SEED_DEFAULT_ADMIN=false, skipping default super_admin seed");
+    return;
+  }
+
+  // Query first instead of ON CONFLICT (nrp): existing site DBs may lack the users_nrp_unique
+  // constraint when non-interactive drizzle-kit push skips prompting on non-empty tables.
+  const existing = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(and(eq(users.nrp, DEFAULT_ADMIN_NRP), isNull(users.homeSite)))
+    .limit(1);
+
+  if (existing.length > 0) {
+    console.log(`ℹ️  Default super_admin (NRP ${DEFAULT_ADMIN_NRP}) already exists`);
+    return;
+  }
+
+  const passwordHash = await bcrypt.hash(DEFAULT_ADMIN_PASSWORD, 10);
+  const [inserted] = await db
+    .insert(users)
+    .values({
+      nrp: DEFAULT_ADMIN_NRP,
+      callsign: DEFAULT_ADMIN_CALLSIGN,
+      password: passwordHash,
+      fullName: DEFAULT_ADMIN_FULL_NAME,
+      rank: process.env.DEFAULT_ADMIN_RANK?.trim() || "JENDERAL",
+      branch: process.env.DEFAULT_ADMIN_BRANCH?.trim() || "TNI AD",
+      role: "super_admin",
+      status: "offline",
+    })
+    .returning({ id: users.id, nrp: users.nrp, callsign: users.callsign });
+
+  console.log(`✅ Seeded default super_admin: ${inserted.callsign} (NRP ${inserted.nrp})`);
 }
 
 seed()

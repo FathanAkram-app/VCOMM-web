@@ -31,6 +31,14 @@ app.use((req, res, next) => {
   next();
 });
 
+// Federation requests are signed over the exact bytes received, so keep them. Their batches
+// (messages with group member lists, call offers) can exceed the default 100kb limit.
+app.use('/federation', express.json({
+  limit: '8mb',
+  verify: (req, _res, buf) => {
+    (req as any).rawBody = buf;
+  },
+}));
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 

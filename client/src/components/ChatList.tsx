@@ -75,31 +75,22 @@ export default function ChatList({
     enabled: !!user,
   });
   
-  // Fungsi untuk mengubah format nama chat
-  const getPartnerName = (chatName: string) => {
-    if (!chatName || !chatName.startsWith('Direct Chat') || !user || !allUsers) return chatName || 'Chat';
-    
-    // Extract ID dari format "Direct Chat X-Y"
-    const match = chatName.match(/Direct Chat (\d+)-(\d+)/);
-    if (!match) return chatName;
-    
-    const [_, id1, id2] = match;
-    const myId = user.id;
-    const partnerId = parseInt(id1) === myId ? parseInt(id2) : parseInt(id1);
-    
-    // Cari pengguna berdasarkan ID
-    const partner = allUsers.find((u: any) => u.id === partnerId);
-    return partner?.callsign || partner?.fullName || chatName;
-  };
-
-  // Resolve the other participant's user id from a direct chat's original
-  // "Direct Chat X-Y" name, so we can look up their online status.
-  const getPartnerId = (chatName: string): number | undefined => {
-    if (!chatName || !user) return undefined;
-    const match = chatName.match(/Direct Chat (\d+)-(\d+)/);
+  // The other participant of a direct chat. The server sends it (otherUserId); the ids in a
+  // "Direct Chat X-Y" name are only meaningful on the site that created the chat, so the name is
+  // read only for chats created here, by servers that do not send otherUserId yet.
+  const getPartnerId = (conversation: any): number | undefined => {
+    if (conversation.isGroup || !user) return undefined;
+    if (typeof conversation.otherUserId === 'number') return conversation.otherUserId;
+    if (conversation.homeSite) return undefined;
+    const match = (conversation.name || '').match(/Direct Chat (\d+)-(\d+)/);
     if (!match) return undefined;
     const [, id1, id2] = match;
     return parseInt(id1) === user.id ? parseInt(id2) : parseInt(id1);
+  };
+
+  const getPartnerName = (conversation: any, partnerId: number | undefined): string => {
+    const partner = Array.isArray(allUsers) ? allUsers.find((u: any) => u.id === partnerId) : undefined;
+    return partner?.callsign || partner?.fullName || conversation.otherUserCallsign || conversation.name || 'Chat';
   };
   
   // Real-time WebSocket handler for ChatList updates
@@ -128,12 +119,16 @@ export default function ChatList({
             // Find and update the chat item if it exists
             const chatIndex = updatedItems.findIndex(chat => chat.id === messageConversationId);
             if (chatIndex >= 0) {
-              // Move this chat to the top and update last message info
+              // Move this chat to the top and update last message info. Only a message from
+              // someone else, in a chat that is not open, adds to its unread count (the server
+              // count from the refetch above stays the reference).
+              const fromOther = message.payload?.senderId !== user?.id;
+              const isOpen = activeChat?.id === messageConversationId;
               const updatedChat = {
                 ...updatedItems[chatIndex],
                 lastMessage: message.payload?.content || 'New message',
                 lastMessageTime: message.payload?.timestamp || new Date().toISOString(),
-                unread: (updatedItems[chatIndex].unread || 0) + 1
+                unread: (updatedItems[chatIndex].unread || 0) + (fromOther && !isOpen ? 1 : 0)
               };
               
               // Remove from current position and add to top
@@ -162,7 +157,7 @@ export default function ChatList({
       window.removeEventListener('websocket-message', handleChatListUpdate as EventListener);
       window.removeEventListener('new-message-realtime', handleChatListUpdate as EventListener);
     };
-  }, [refetchConversations]);
+  }, [refetchConversations, activeChat?.id, user?.id]);
 
   // Seed online status from the users list (each user is enriched with a live
   // 'online'/'offline' status by /api/all-users).
@@ -181,6 +176,11 @@ export default function ChatList({
   useEffect(() => {
     const handleUserStatus = (event: CustomEvent) => {
       const message = event.detail;
+      // Who is online, sent by the server after every reconnect (events missed meanwhile are lost)
+      if (message?.type === 'presence_snapshot' && Array.isArray(message.payload?.online)) {
+        setOnlineUserIds(new Set<number>(message.payload.online.map(Number)));
+        return;
+      }
       if (message?.type !== 'user_status' || !message.payload) return;
       const { userId, status } = message.payload;
       setOnlineUserIds(prev => {
@@ -212,34 +212,26 @@ export default function ChatList({
       // 2. Direct chat selalu ditampilkan jika pengguna adalah anggota percakapan tersebut
       const chatsFiltered = conversations;
       
-      const formattedChats = chatsFiltered.map((conversation: any) => ({
-        id: conversation.id,
-        name: conversation.name || 'Unnamed Chat',
-        isGroup: conversation.isGroup,
-        members: conversation.memberCount || 2,
-        lastMessage: typeof conversation.lastMessage === 'string' 
-          ? conversation.lastMessage 
-          : (conversation.lastMessage?.content || ''),
-        lastMessageTime: conversation.lastMessageTime || conversation.updatedAt,
-        unread: conversation.unreadCount || 0,
-        isOnline: false,
-        otherUserId: conversation.isGroup ? undefined : getPartnerId(conversation.name || ''),
-      }));
-      
-      // Ubah nama chat langsung di effect ini
-      if (allUsers && Array.isArray(allUsers) && user) {
-        formattedChats.forEach(chat => {
-          if (!chat.isGroup) {
-            // Dapatkan nama yang benar untuk chat
-            chat.name = getPartnerName(chat.name);
-            
-            // Jika nama chat sama dengan nama user saat ini, jangan tampilkan
-            if (chat.name.toLowerCase() === user.callsign?.toLowerCase()) {
-              chat.name = "Chat dengan diri sendiri";
-            }
-          }
-        });
-      }
+      const formattedChats = chatsFiltered.map((conversation: any) => {
+        const otherUserId = getPartnerId(conversation);
+        let name = conversation.isGroup ? (conversation.name || 'Unnamed Chat') : getPartnerName(conversation, otherUserId);
+        if (!conversation.isGroup && name.toLowerCase() === user?.callsign?.toLowerCase()) {
+          name = "Chat dengan diri sendiri";
+        }
+        return {
+          id: conversation.id,
+          name,
+          isGroup: conversation.isGroup,
+          members: conversation.memberCount || 2,
+          lastMessage: typeof conversation.lastMessage === 'string'
+            ? conversation.lastMessage
+            : (conversation.lastMessage?.content || ''),
+          lastMessageTime: conversation.lastMessageTime || conversation.updatedAt,
+          unread: conversation.unreadCount || 0,
+          isOnline: false,
+          otherUserId,
+        };
+      });
       
       // Sort chat berdasarkan waktu pesan terakhir (terbaru di atas)
       const sortedChats = formattedChats.sort((a, b) => {

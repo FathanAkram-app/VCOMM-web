@@ -1,17 +1,73 @@
 import { WebSocket } from 'ws';
 import { IStorage } from '../../storage';
+import { getSessionUser } from '../../auth';
 import { AuthenticatedWebSocket, ClientsMap, SessionsMap } from '../utils/types';
 import { WebSocketMessage } from '@shared/schema';
+
+// Transitional escape hatch for app builds that predate token auth. Never enable it on a
+// federated site: anyone could otherwise claim any userId.
+const ALLOW_LEGACY_AUTH = process.env.WS_ALLOW_LEGACY_AUTH === 'true';
+
+/** Close code sent when the socket's session token is missing, expired or for another user. */
+export const WS_CLOSE_INVALID_SESSION = 4401;
+
+/** Close code when the session could not be checked (store unavailable); the client retries. */
+const WS_CLOSE_TRY_AGAIN = 1013;
+
+/**
+ * Resolve the user a socket may authenticate as. The session token can come from the auth
+ * payload (mobile foreground), or from the upgrade request (native background service / web
+ * cookie). Returns null when the token is missing, unknown, or belongs to a different user.
+ */
+async function resolveAuthenticatedUserId(ws: AuthenticatedWebSocket, payload: any): Promise<number | null> {
+  const claimedUserId = Number(payload?.userId);
+  const sessionToken = typeof payload?.sessionToken === 'string' && payload.sessionToken
+    ? payload.sessionToken
+    : ws.upgradeSessionId;
+
+  if (sessionToken) {
+    const sessionUser = await getSessionUser(sessionToken);
+    if (sessionUser && (!claimedUserId || sessionUser.id === claimedUserId)) {
+      return sessionUser.id;
+    }
+    return null;
+  }
+
+  if (ALLOW_LEGACY_AUTH && Number.isInteger(claimedUserId) && claimedUserId > 0) {
+    console.warn(`[WebSocket] ⚠️ Legacy userId-only auth accepted for user ${claimedUserId} (WS_ALLOW_LEGACY_AUTH=true)`);
+    return claimedUserId;
+  }
+  return null;
+}
 
 export function createAuthHandler(
   storage: IStorage,
   clients: ClientsMap,
   activeSessions: SessionsMap,
-  broadcastToAll: (message: WebSocketMessage, excludeUserId?: number) => void
+  broadcastToAll: (message: WebSocketMessage, excludeUserId?: number) => void,
+  /** After a socket authenticated; `ws` is the new socket (for the state snapshot it gets). */
+  onUserConnected?: (userId: number, ws: AuthenticatedWebSocket) => void
 ) {
   return async function handleAuth(ws: AuthenticatedWebSocket, data: any) {
-    const { userId, source = 'foreground' } = data.payload;
-    if (!userId) return;
+    let userId: number | null;
+    try {
+      userId = await resolveAuthenticatedUserId(ws, data.payload);
+    } catch (error) {
+      // Not an invalid session: closing without auth_error lets the device reconnect and keep
+      // its login
+      console.error('[WebSocket] Session store unavailable, asking client to retry:', error);
+      if (ws.readyState === WebSocket.OPEN) ws.close(WS_CLOSE_TRY_AGAIN, 'try_again');
+      return;
+    }
+    if (!userId) {
+      console.warn('[WebSocket] Rejected auth: missing or invalid session token');
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'auth_error', payload: { reason: 'invalid_session' } }));
+        ws.close(WS_CLOSE_INVALID_SESSION, 'invalid_session');
+      }
+      return;
+    }
+    const { source = 'foreground' } = data.payload ?? {};
 
     // Validate source
     const connectionSource = (source === 'background') ? 'background' : 'foreground';
@@ -110,5 +166,7 @@ export function createAuthHandler(
     } catch (error) {
       console.error(`[Auth] Error delivering missed calls for user ${userId}:`, error);
     }
+
+    onUserConnected?.(userId, ws);
   };
 }

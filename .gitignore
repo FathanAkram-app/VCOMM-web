@@ -21,3 +21,5 @@ nginx-logs/
 
 # Uploads (user-generated content)
 uploads/
+# Federation peer list with shared secrets (real sites). Dev examples live in federation/dev-peers.*.json
+federation-peers.json

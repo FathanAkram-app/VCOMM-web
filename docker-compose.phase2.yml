@@ -1,0 +1,53 @@
+# Phase 2 override for a site server that already runs VCOMM with ~/VCOMM-web/docker-compose.yml.
+# The site's compose stays untouched; this file only adds/changes the lines below.
+#
+#   cd ~/VCOMM-web
+#   docker compose -f docker-compose.yml -f docker-compose.phase2.yml --env-file .env.phase2 up -d --no-build
+#
+# Every value comes from .env.phase2 on that server (see FEDERATION.md, "Uji 2 site sungguhan");
+# nothing secret is written here. Going back = run the site's own compose without this file.
+
+services:
+  vcomm-app:
+    # Container logs are capped (Docker keeps them forever by default and the disk filled up)
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    # The Phase 2 image keeps its own tag (e.g. vcomm-backend:phase2-20261110), so the site's
+    # existing vcomm-app:latest is not replaced. A new build only changes VCOMM_IMAGE.
+    image: ${VCOMM_IMAGE:?VCOMM_IMAGE must be set in .env.phase2 (e.g. vcomm-backend:phase2-20261110)}
+    environment:
+      # Plain HTTP on :5000: the mobile app and the desktop app call http://<ip>:5000, and servers
+      # call each other the same way. (With HTTPS_ENABLED=true the app only answers HTTPS.)
+      - HTTPS_ENABLED=false
+      - FEDERATION_ENABLED=true
+      - FEDERATION_SITE_CODE=${FEDERATION_SITE_CODE:?FEDERATION_SITE_CODE must be set in .env.phase2}
+      - FEDERATION_SITE_NAME=${FEDERATION_SITE_NAME:-}
+      - FEDERATION_PUBLIC_URL=${FEDERATION_PUBLIC_URL:?FEDERATION_PUBLIC_URL must be set in .env.phase2}
+      # Master IP registry: list of sites in Admin -> Federasi (test, then connect with a pairing
+      # code), e.g. http://blm.id:3003/api/v1. Empty = sites are added by address and code by hand.
+      - FEDERATION_REGISTRY_URL=${FEDERATION_REGISTRY_URL:-}
+      - FEDERATION_REGISTRY_APP=${FEDERATION_REGISTRY_APP:-chat}
+      - FEDERATION_AUTO_INTRODUCE=${FEDERATION_AUTO_INTRODUCE:-true}
+      # First super admin of this server when it has none (NRP of a local account)
+      - BOOTSTRAP_SUPER_ADMIN_NRP=${BOOTSTRAP_SUPER_ADMIN_NRP:-}
+      # STUN/TURN for calls: same secret as coturn
+      - TURN_SECRET=${TURN_SECRET:?TURN_SECRET must be set in .env.phase2}
+      - TURN_PUBLIC_HOST=${TURN_PUBLIC_HOST:-}
+
+  coturn:
+    # Container logs are capped (Docker keeps them forever by default and the disk filled up)
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    # Same host network as before. The secret and this site's IP come from .env.phase2.
+    environment:
+      - TURN_SECRET=${TURN_SECRET:?TURN_SECRET must be set in .env.phase2}
+      - TURN_EXTERNAL_IP=${TURN_EXTERNAL_IP:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - exec turnserver -c /etc/coturn/turnserver.conf --static-auth-secret="$$TURN_SECRET" $${TURN_EXTERNAL_IP:+--external-ip=$$TURN_EXTERNAL_IP --relay-ip=$$TURN_EXTERNAL_IP}

@@ -1,8 +1,12 @@
 import { IStorage } from '../storage';
 import { Conversation, InsertConversation, ConversationMember, InsertConversationMember } from '@shared/schema';
+import type { FederationService } from '../federation/federation.service';
 
 export class ConversationsService {
-  constructor(private storage: IStorage) {}
+  constructor(
+    private storage: IStorage,
+    private federation?: Pick<FederationService, 'assignDirectChatGlobalId'>
+  ) {}
 
   async getUserConversations(userId: number): Promise<Conversation[]> {
     return await this.storage.getUserConversations(userId);
@@ -41,6 +45,15 @@ export class ConversationsService {
     // Add members
     await this.storage.addConversationMember(currentUserId, conversation.id, 'member');
     await this.storage.addConversationMember(otherUserId, conversation.id, 'member');
+
+    // A chat with someone on another site gets the id both sites derive for this pair; if the
+    // other site already shared its copy, that copy is used instead of the one just created.
+    if (this.federation) {
+      const conversationId = await this.federation.assignDirectChatGlobalId(conversation.id, currentUserId, otherUserId);
+      if (conversationId !== conversation.id) {
+        return (await this.storage.getConversation(conversationId))!;
+      }
+    }
 
     return conversation;
   }

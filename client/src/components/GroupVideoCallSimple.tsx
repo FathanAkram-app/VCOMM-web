@@ -5,6 +5,7 @@ import { useCall } from '@/hooks/useCall';
 import { useLocation } from 'wouter';
 import { useQuery } from '@tanstack/react-query';
 import { getIceServerConfig } from '../lib/webrtcConfig';
+import { acquireCallMedia, releaseCallMedia } from '../lib/callMedia';
 
 /**
  * GroupVideoCallSimple - Sistem group video call yang bersih dan sederhana
@@ -22,6 +23,9 @@ export default function GroupVideoCallSimple() {
   // Local video refs and state
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  // The stream and mount state for cleanups, which only see the first render's state
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
   const [isVideoEnabled, setIsVideoEnabled] = useState(true);
   const [isAudioEnabled, setIsAudioEnabled] = useState(true);
   
@@ -158,7 +162,22 @@ export default function GroupVideoCallSimple() {
     return false;
   };
 
-  // Reusable media initialization function  
+  /** The call is over for this screen: every peer connection closed, camera and microphone off. */
+  const releaseCallResources = () => {
+    peerConnectionsRef.current.forEach((pc) => {
+      try { pc.close(); } catch { /* already closed */ }
+    });
+    peerConnectionsRef.current.clear();
+    pendingICECandidatesRef.current.clear();
+    remoteStreamsRef.current.clear();
+    releaseCallMedia(localStreamRef.current);
+    localStreamRef.current = null;
+    if (localVideoRef.current) localVideoRef.current.srcObject = null;
+    connectionTimeouts.current.forEach(timeout => clearTimeout(timeout));
+    connectionTimeouts.current.clear();
+  };
+
+  // Reusable media initialization function
   const initializeMediaStream = async () => {
     try {
         console.log('[GroupVideoCallSimple] Initializing media with video enabled from start...');
@@ -179,8 +198,15 @@ export default function GroupVideoCallSimple() {
           }
         };
 
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
-        
+        const stream = await acquireCallMedia(constraints);
+        // The screen closed (call ended) while the browser was still opening the camera
+        if (!mountedRef.current) {
+          releaseCallMedia(stream);
+          return stream;
+        }
+        releaseCallMedia(localStreamRef.current);
+        localStreamRef.current = stream;
+
         console.log('[GroupVideoCallSimple] ✅ Got media stream:', {
           id: stream.id,
           active: stream.active,
@@ -215,11 +241,11 @@ export default function GroupVideoCallSimple() {
 
   // Initialize local media stream saat component mount dengan enhanced stability
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
     let retryCount = 0;
-    
+
     const initWithRetry = async () => {
-      while (mounted && retryCount < 3) {
+      while (mountedRef.current && retryCount < 3) {
         try {
           await initializeMediaStream();
           break; // Success
@@ -238,14 +264,17 @@ export default function GroupVideoCallSimple() {
     
     initWithRetry();
 
+    // Call ended (by the server or a hang-up): close the connections and the camera now
+    const handleCallEnded = () => releaseCallResources();
+    window.addEventListener('group-call-ended', handleCallEnded);
+
     // Cleanup saat component unmount
     return () => {
-      mounted = false;
-      if (localStream) {
-        localStream.getTracks().forEach(track => track.stop());
-        console.log('[GroupVideoCallSimple] 🧹 Local stream cleaned up');
-      }
-      
+      mountedRef.current = false;
+      window.removeEventListener('group-call-ended', handleCallEnded);
+      releaseCallResources();
+      console.log('[GroupVideoCallSimple] 🧹 Local stream cleaned up');
+
       // Clear all connection timeouts
       connectionTimeouts.current.forEach(timeout => clearTimeout(timeout));
       connectionTimeouts.current.clear();
@@ -851,8 +880,19 @@ export default function GroupVideoCallSimple() {
           // Clear reconnection state
           reconnectionState.current.delete(userId);
         } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-          console.log('[GroupVideoCallSimple] ❌ Connection failed for user', userId, '- manual refresh required');
-          // No automatic reconnection - user must manually refresh
+          console.log('[GroupVideoCallSimple] ❌ Connection lost for user', userId, '- checking the participant list');
+          // Still not connected after 10 s: ask the server who is in the call. A participant who
+          // left (and whose leave this browser missed) is then dropped from the list and the tile.
+          const watched = pc!;
+          setTimeout(() => {
+            if (watched.connectionState !== 'failed' && watched.connectionState !== 'disconnected') return;
+            window.dispatchEvent(new CustomEvent('send-websocket-message', {
+              detail: {
+                type: 'request_group_participants',
+                payload: { callId: activeCall?.callId, groupId: activeCall?.groupId },
+              },
+            }));
+          }, 10000);
         } else if (pc.connectionState === 'connecting') {
           console.log('[GroupVideoCallSimple] ⏳ Connecting to user', userId, '- please wait...');
           // No automatic timeout restart - let connection attempt naturally
@@ -1101,10 +1141,7 @@ export default function GroupVideoCallSimple() {
     return () => {
       // Only cleanup on actual unmount, not on re-renders
       console.log('[GroupVideoCallSimple] 🧹 Component unmounting - final cleanup');
-      cleanupPeerConnections();
-      if (localStream) {
-        localStream.getTracks().forEach(track => track.stop());
-      }
+      releaseCallResources();
     };
   }, []); // Empty dependency array to prevent re-running
 
@@ -1219,8 +1256,10 @@ export default function GroupVideoCallSimple() {
   // Handle hangup dengan comprehensive cleanup
   const handleHangup = () => {
     console.log('[GroupVideoCallSimple] Hanging up call...');
-    
+
     try {
+      // Camera off and connections closed right away, even before the delayed hangupCall
+      releaseCallResources();
       // Stop dan cleanup local stream PERTAMA dengan force cleanup
       if (localStream) {
         console.log('[GroupVideoCallSimple] 🛑 Force stopping local stream tracks...');

@@ -1,4 +1,4 @@
-import { eq, desc, sql } from "drizzle-orm";
+import { and, eq, desc, isNull, sql } from "drizzle-orm";
 import { db } from "./db";
 import { 
   militaryRanks, 
@@ -243,26 +243,65 @@ export class CMSStorage {
       branch: users.branch,
       role: users.role,
       status: users.status,
+      homeSite: users.homeSite,
       createdAt: users.createdAt,
       updatedAt: users.updatedAt
     }).from(users).orderBy(users.createdAt);
   }
 
-  async updateUserRole(userId: number, role: string): Promise<any> {
+  // Columns an admin may see of a personnel (never the password hash)
+  private readonly adminUserColumns = {
+    id: users.id,
+    callsign: users.callsign,
+    nrp: users.nrp,
+    fullName: users.fullName,
+    rank: users.rank,
+    branch: users.branch,
+    role: users.role,
+    status: users.status,
+    homeSite: users.homeSite,
+    createdAt: users.createdAt,
+    updatedAt: users.updatedAt,
+  };
+
+  async getUserForAdmin(userId: number) {
+    const [user] = await db.select(this.adminUserColumns).from(users).where(eq(users.id, userId));
+    return user;
+  }
+
+  /** Super admins of this server (accounts of other sites do not count). */
+  async countSuperAdmins(): Promise<number> {
+    const [row] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(users)
+      // A disabled super admin cannot log in, so it does not keep the server manageable
+      .where(and(eq(users.role, 'super_admin'), isNull(users.homeSite), sql`coalesce(${users.status}, '') <> 'disabled'`));
+    return row?.count ?? 0;
+  }
+
+  async findLocalUserByNrp(nrp: string) {
+    const [user] = await db
+      .select(this.adminUserColumns)
+      .from(users)
+      .where(and(eq(users.nrp, nrp), isNull(users.homeSite)));
+    return user;
+  }
+
+  async updateUserRole(userId: number, role: string) {
     const [user] = await db
       .update(users)
       .set({ role, updatedAt: new Date() })
       .where(eq(users.id, userId))
-      .returning();
+      .returning(this.adminUserColumns);
     return user;
   }
 
-  async updateUserStatus(userId: number, status: string): Promise<any> {
+  async updateUserStatus(userId: number, status: string) {
     const [user] = await db
       .update(users)
       .set({ status, updatedAt: new Date() })
       .where(eq(users.id, userId))
-      .returning();
+      .returning(this.adminUserColumns);
     return user;
   }
 

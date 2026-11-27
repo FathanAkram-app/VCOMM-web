@@ -1,38 +1,46 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { IStorage } from '../storage';
 
-export function createIsAdminMiddleware(storage: IStorage) {
+export const ADMIN_ROLES = ['admin', 'super_admin'] as const;
+
+/**
+ * Lets the request through when the caller's role (read fresh from the database, so a change
+ * applies at once) is one of `roles`. The caller's row is kept on req.adminUser for later checks.
+ */
+function createRoleMiddleware(storage: IStorage, roles: readonly string[], label: string) {
   return async (req: any, res: Response, next: NextFunction) => {
     try {
-      // Enhanced session validation
-      if (!req.session || !req.session.passport || !req.session.passport.user) {
-        console.log('[ADMIN ACCESS] No valid session found');
-        return res.status(401).json({ message: 'Unauthorized - Session required' });
-      }
-
+      // Login stores the user in session.user (server/auth.ts)
       const user = req.user?.claims || req.session?.user;
       if (!user || !user.id) {
-        console.log('[ADMIN ACCESS] No user ID found in session');
         return res.status(401).json({ message: 'Unauthorized - User ID required' });
       }
 
-      // Get user data from database to check current role
       const userRecord = await storage.getUser(user.id);
       if (!userRecord) {
-        console.log('[ADMIN ACCESS] User not found in database:', user.id);
         return res.status(401).json({ message: 'Unauthorized - User not found' });
       }
 
-      if (userRecord.role !== 'admin' && userRecord.role !== 'super_admin') {
-        console.log('[ADMIN ACCESS] Insufficient privileges for user:', userRecord.callsign, 'Role:', userRecord.role);
-        return res.status(403).json({ message: 'Admin access required' });
+      if (!userRecord.role || !roles.includes(userRecord.role)) {
+        console.log(`[ADMIN ACCESS] ${label} required, refused for ${userRecord.callsign} (role ${userRecord.role})`);
+        return res.status(403).json({ message: `Hanya ${label} yang boleh melakukan ini` });
       }
 
-      console.log('[ADMIN ACCESS] Authorized admin access for:', userRecord.callsign, 'Role:', userRecord.role);
+      req.adminUser = userRecord;
       next();
     } catch (error) {
       console.error('Error checking admin status:', error);
       res.status(500).json({ message: 'Failed to verify admin status' });
     }
   };
+}
+
+/** Admin or super admin. */
+export function createIsAdminMiddleware(storage: IStorage) {
+  return createRoleMiddleware(storage, ADMIN_ROLES, 'Admin');
+}
+
+/** Super admin only: roles of other personnel, and pairing this server with other sites. */
+export function createIsSuperAdminMiddleware(storage: IStorage) {
+  return createRoleMiddleware(storage, ['super_admin'], 'Super Admin');
 }

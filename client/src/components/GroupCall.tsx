@@ -5,6 +5,7 @@ import { useCall } from '@/hooks/useCall';
 import { useLocation } from 'wouter';
 import { useQuery } from '@tanstack/react-query';
 import { getIceServerConfig } from '../lib/webrtcConfig';
+import { acquireCallMedia, releaseCallMedia } from '../lib/callMedia';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { audioManager, setPreferredAudioOutput, isEarphoneConnected, getCurrentAudioOutput } from '@/utils/audioManager';
 
@@ -37,6 +38,9 @@ export default function GroupCall({ groupId, groupName, callType = 'audio' }: Gr
   // Local audio state
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [isAudioEnabled, setIsAudioEnabled] = useState(true);
+  // The stream and mount state for cleanups, which only see the first render's state
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
   
   // Audio output management state
   const [currentAudioOutput, setCurrentAudioOutput] = useState<'earpiece' | 'speaker' | 'earphone'>('speaker');
@@ -185,6 +189,18 @@ export default function GroupCall({ groupId, groupName, callType = 'audio' }: Gr
     });
   };
 
+  /** The call is over for this screen: every peer connection closed, microphone off. */
+  const releaseCallResources = () => {
+    peerConnectionsRef.current.forEach((pc) => {
+      try { pc.close(); } catch { /* already closed */ }
+    });
+    peerConnectionsRef.current.clear();
+    releaseCallMedia(localStreamRef.current);
+    localStreamRef.current = null;
+    connectionTimeouts.current.forEach(timeout => clearTimeout(timeout));
+    connectionTimeouts.current.clear();
+  };
+
   // Media initialization function untuk audio-only calls
   const initializeMediaStream = async () => {
     try {
@@ -207,8 +223,15 @@ export default function GroupCall({ groupId, groupName, callType = 'audio' }: Gr
         video: false // Audio-only untuk group calls
       };
 
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      
+      const stream = await acquireCallMedia(constraints);
+      // The screen closed (call ended) while the browser was still opening the microphone
+      if (!mountedRef.current) {
+        releaseCallMedia(stream);
+        return stream;
+      }
+      releaseCallMedia(localStreamRef.current);
+      localStreamRef.current = stream;
+
       console.log('[GroupCall] ✅ Got media stream:', {
         id: stream.id,
         active: stream.active,
@@ -237,18 +260,18 @@ export default function GroupCall({ groupId, groupName, callType = 'audio' }: Gr
 
   // Initialize local media stream saat component mount dengan enhanced stability
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
     let retryCount = 0;
-    
+
     const initWithRetry = async () => {
-      while (mounted && retryCount < 3) {
+      while (mountedRef.current && retryCount < 3) {
         try {
           await initializeMediaStream();
           break; // Success
         } catch (error) {
           retryCount++;
           console.warn(`[GroupCall] ⚠️ Media initialization attempt ${retryCount} failed:`, error);
-          
+
           if (retryCount < 3) {
             await new Promise(resolve => setTimeout(resolve, 1000 * retryCount)); // Exponential backoff
           } else {
@@ -257,21 +280,20 @@ export default function GroupCall({ groupId, groupName, callType = 'audio' }: Gr
         }
       }
     };
-    
+
     initWithRetry();
+
+    // Call ended (by the server or a hang-up): close the connections and the microphone now
+    const handleCallEnded = () => releaseCallResources();
+    window.addEventListener('group-call-ended', handleCallEnded);
 
     // Cleanup saat component unmount
     return () => {
-      mounted = false;
-      if (localStream) {
-        localStream.getTracks().forEach(track => track.stop());
-        console.log('[GroupCall] 🧹 Local stream cleaned up');
-      }
-      
-      // Clear all connection timeouts
-      connectionTimeouts.current.forEach(timeout => clearTimeout(timeout));
-      connectionTimeouts.current.clear();
-      
+      mountedRef.current = false;
+      window.removeEventListener('group-call-ended', handleCallEnded);
+      releaseCallResources();
+      console.log('[GroupCall] 🧹 Local stream and peer connections cleaned up');
+
       // Clear reconnection state
       reconnectionState.current.clear();
       
@@ -1157,10 +1179,8 @@ export default function GroupCall({ groupId, groupName, callType = 'audio' }: Gr
     peerConnectionsRef.current.clear();
     
     // Stop local stream
-    if (localStream) {
-      localStream.getTracks().forEach(track => track.stop());
-    }
-    
+    releaseCallResources();
+
     // Call the hangup function
     hangupCall();
     

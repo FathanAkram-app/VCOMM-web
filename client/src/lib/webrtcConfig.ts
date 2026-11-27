@@ -1,39 +1,59 @@
 /**
  * WebRTC Configuration
  * Shared configuration for all WebRTC connections in the Web Client
+ *
+ * STUN and TURN come from this site's own server (GET /api/webrtc/ice-servers): its coturn, with
+ * a short-lived TURN credential. No public STUN (sites have no internet) and no fixed password.
+ * Peer connections are built synchronously, so the list is loaded ahead (loadIceServers) and
+ * kept fresh; until it arrives, STUN on this server is used.
  */
 
-// Configurable TURN server defaults
-// These should match the values in the turnserver.conf file
-const TURN_USERNAME = 'test';
-const TURN_CREDENTIAL = 'test123';
+let cachedIceServers: RTCIceServer[] | null = null;
+let cachedExpiresAt = 0;
+let loading: Promise<void> | null = null;
+// Fetch again this long before the TURN credential expires
+const REFRESH_MARGIN_MS = 10 * 60 * 1000;
 
-/**
- * Returns the standard ICE server configuration, including public STUN servers
- * and the local TURN server for cross-network (NAT traversal) capabilities.
- */
+function fallbackIceServers(): RTCIceServer[] {
+  const host = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'chat.id';
+  return [{ urls: `stun:${host}:3478` }];
+}
+
+/** Loads (or refreshes) the ICE servers for this user. Safe to call often. */
+export function loadIceServers(): Promise<void> {
+  if (cachedIceServers && cachedExpiresAt - REFRESH_MARGIN_MS > Date.now()) return Promise.resolve();
+  if (loading) return loading;
+  loading = (async () => {
+    try {
+      const res = await fetch('/api/webrtc/ice-servers', { credentials: 'include' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) {
+        cachedIceServers = data.iceServers;
+        cachedExpiresAt = Number(data.expiresAt) || 0;
+      }
+    } catch (error) {
+      console.warn('[WebRTC] Could not load ICE servers, using STUN on this server:', error);
+    } finally {
+      loading = null;
+    }
+  })();
+  return loading;
+}
+
+/** Forget the ICE servers (logout). */
+export function clearIceServers(): void {
+  cachedIceServers = null;
+  cachedExpiresAt = 0;
+}
+
+/** ICE configuration for a new RTCPeerConnection. */
 export const getIceServerConfig = (): RTCConfiguration => {
-  // Try to use the same host as the window location if available, otherwise default to the known IP.
-  // In a real production setup, this could be fetched from an API.
-  let host = '192.168.100.241';
-  if (typeof window !== 'undefined' && window.location.hostname && window.location.hostname !== 'localhost') {
-     // Optional: If we want to dynamically use the current server's IP, we could uncomment this
-     // host = window.location.hostname;
-  }
-  
-  const turnServer = `${host}:3478`;
+  // Refresh in the background when the credential is about to expire
+  if (!cachedIceServers || cachedExpiresAt - REFRESH_MARGIN_MS <= Date.now()) void loadIceServers();
 
   return {
-    iceServers: [
-      // Google's public STUN servers
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-      // TURN server (local network cross-routing)
-      { urls: `turn:${turnServer}`, username: TURN_USERNAME, credential: TURN_CREDENTIAL },
-      { urls: `turn:${turnServer}?transport=udp`, username: TURN_USERNAME, credential: TURN_CREDENTIAL },
-      { urls: `turn:${turnServer}?transport=tcp`, username: TURN_USERNAME, credential: TURN_CREDENTIAL },
-    ],
+    iceServers: cachedIceServers ?? fallbackIceServers(),
     iceTransportPolicy: 'all',
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require'

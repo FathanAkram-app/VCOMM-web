@@ -9,6 +9,9 @@ services:
       - NODE_ENV=production
       - DATABASE_URL=postgresql://vcomm_user:vcomm_password@postgres:5432/vcomm_db?sslmode=disable
       - SESSION_SECRET=local-vcomm-secret-key-change-this
+      # STUN/TURN for calls: same secret as coturn; host defaults to the address clients use
+      - TURN_SECRET=${TURN_SECRET:?TURN_SECRET must be set (same value for vcomm-app and coturn)}
+      - TURN_PUBLIC_HOST=${TURN_PUBLIC_HOST:-}
       # Plain HTTP for local/LAN + mobile: the mobile app connects over http/ws to this port.
       # Enabling HTTPS here would serve wss:// only and break the mobile client (which uses http)
       # until the app is given an https scheme setting AND the mkcert/TLS CA is trusted on-device.
@@ -75,7 +78,14 @@ services:
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
       - coturn_logs:/var/log/turnserver
-    command: [ "-c", "/etc/coturn/turnserver.conf" ]
+    # Secret and this site's IP come from the environment (.env): TURN_SECRET must match the app's,
+    # TURN_EXTERNAL_IP is this site's IP that devices and other sites' TURN servers reach
+    environment:
+      - TURN_SECRET=${TURN_SECRET:?TURN_SECRET must be set (same value for vcomm-app and coturn)}
+      - TURN_EXTERNAL_IP=${TURN_EXTERNAL_IP:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - exec turnserver -c /etc/coturn/turnserver.conf --static-auth-secret="$$TURN_SECRET" $${TURN_EXTERNAL_IP:+--external-ip=$$TURN_EXTERNAL_IP --relay-ip=$$TURN_EXTERNAL_IP}
 
   # Gotify Push Notification Server
   gotify:

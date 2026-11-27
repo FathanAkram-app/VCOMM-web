@@ -1,0 +1,8 @@
+[
+  {
+    "siteCode": "S2",
+    "siteName": "Site 2",
+    "baseUrl": "http://172.30.0.12:5000",
+    "secret": "dev-only-s1-s2-shared-secret-change-me-0001"
+  }
+]

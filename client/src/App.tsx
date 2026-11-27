@@ -8,7 +8,6 @@ import Login from "@/pages/Login";
 import Register from "@/pages/Register";
 import Chat from "@/pages/Chat";
 import Settings from "@/pages/Settings";
-import Admin from "@/pages/Admin";
 import SuperAdmin from "@/pages/SuperAdmin";
 import NotFound from "@/pages/not-found";
 import AudioCall from "@/components/AudioCall";
@@ -231,7 +230,9 @@ function Router() {
       <Route path="/admin">
         <AuthCheck>
           <AdminGuard>
-            <Admin />
+            <CallProvider>
+              <Chat initialView="admin" />
+            </CallProvider>
           </AdminGuard>
         </AuthCheck>
       </Route>

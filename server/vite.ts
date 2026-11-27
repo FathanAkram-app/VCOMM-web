@@ -68,11 +68,17 @@ export async function setupVite(app: Express, server: Server) {
 }
 
 export function serveStatic(app: Express) {
-  const distPath = path.resolve(import.meta.dirname, "public");
+  // Bundled server (dist/index.js): dist/public. Server run from source with tsx: server/public,
+  // or the client build in dist/public (npx vite build) when that does not exist.
+  const candidates = [
+    path.resolve(import.meta.dirname, "public"),
+    path.resolve(import.meta.dirname, "..", "dist", "public"),
+  ];
+  const distPath = candidates.find((dir) => fs.existsSync(dir));
 
-  if (!fs.existsSync(distPath)) {
+  if (!distPath) {
     throw new Error(
-      `Could not find the build directory: ${distPath}, make sure to build the client first`,
+      `Could not find the build directory (${candidates.join(" or ")}), make sure to build the client first`,
     );
   }
 

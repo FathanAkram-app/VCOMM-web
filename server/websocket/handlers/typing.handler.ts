@@ -2,7 +2,8 @@ import { WebSocketMessage } from '@shared/schema';
 import { AuthenticatedWebSocket } from '../utils/types';
 
 export function createTypingHandler(
-  broadcastToConversation: (conversationId: number, message: WebSocketMessage) => Promise<void>
+  broadcastToConversation: (conversationId: number, message: WebSocketMessage) => Promise<void>,
+  onTyping?: (userId: number, conversationId: number, isTyping: boolean) => void
 ) {
   return async function handleTyping(ws: AuthenticatedWebSocket, data: any) {
     if (!ws.userId) return;
@@ -18,6 +19,7 @@ export function createTypingHandler(
           isTyping
         }
       });
+      onTyping?.(ws.userId, conversationId, !!isTyping);
     }
   };
 }
