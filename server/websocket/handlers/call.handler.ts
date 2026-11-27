@@ -41,7 +41,9 @@ export function createCallHandlers(
   async function handleInitiateCall(ws: AuthenticatedWebSocket, data: any) {
     if (!ws.userId) return;
 
-    const { callId, toUserId, callType, fromUserId, fromUserName } = data.payload;
+    const { callId, toUserId: rawToUserId, callType, fromUserId: rawFromUserId, fromUserName } = data.payload || {};
+    const fromUserId = Number(rawFromUserId ?? ws.userId);
+    const toUserId = rawToUserId ? Number(rawToUserId) : 0;
     console.log(`[Call] User ${fromUserId} (${fromUserName}) initiating ${callType} call to ${toUserId}`);
 
     // Never process an initiate with no target — it would previously fall through and the
@@ -208,7 +210,8 @@ export function createCallHandlers(
   async function handleAcceptCall(ws: AuthenticatedWebSocket, data: any) {
     if (!ws.userId) return;
 
-    const { callId, toUserId } = data.payload;
+    const { callId, toUserId: rawToUserId } = data.payload || {};
+    const toUserId = Number(rawToUserId);
     console.log(`[Call] User ${ws.userId} accepted call ${callId}, notifying user ${toUserId}`);
 
     // Mark call as processed so timeout won't fire
@@ -234,7 +237,8 @@ export function createCallHandlers(
   async function handleRejectCall(ws: AuthenticatedWebSocket, data: any) {
     if (!ws.userId) return;
 
-    const { callId, toUserId, reason } = data.payload;
+    const { callId, toUserId: rawToUserId, reason } = data.payload || {};
+    const toUserId = Number(rawToUserId);
     console.log(`[Call] User ${ws.userId} rejected call ${callId}`, reason ? `(reason: ${reason})` : '(no reason)');
 
     // Mark call as processed so timeout won't fire
@@ -274,7 +278,8 @@ export function createCallHandlers(
   async function handleEndCall(ws: AuthenticatedWebSocket, data: any) {
     if (!ws.userId) return;
 
-    const { callId, toUserId, groupId } = data.payload;
+    const { callId, toUserId: rawToUserId, groupId } = data.payload || {};
+    const toUserId = Number(rawToUserId);
     console.log(`[Call] User ${ws.userId} ended call ${callId}`);
 
     // Mark call as processed so timeout won't fire

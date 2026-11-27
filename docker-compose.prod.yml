@@ -93,7 +93,11 @@ services:
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
       - coturn_logs:/var/log/turnserver
-    command: ["-c", "/etc/coturn/turnserver.conf"]
+    environment:
+      - TURN_EXTERNAL_IP=${TURN_EXTERNAL_IP:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - exec turnserver -c /etc/coturn/turnserver.conf $${TURN_EXTERNAL_IP:+--external-ip=$$TURN_EXTERNAL_IP --relay-ip=$$TURN_EXTERNAL_IP}
     networks:
       - vcomm-network
 

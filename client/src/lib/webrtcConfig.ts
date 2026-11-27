@@ -13,22 +13,18 @@ const TURN_CREDENTIAL = 'test123';
  * and the local TURN server for cross-network (NAT traversal) capabilities.
  */
 export const getIceServerConfig = (): RTCConfiguration => {
-  // Try to use the same host as the window location if available, otherwise default to the known IP.
-  // In a real production setup, this could be fetched from an API.
-  let host = '192.168.100.241';
+  // Use the current server host dynamically (sites have no public internet, fallback to chat.id)
+  let host = 'chat.id';
   if (typeof window !== 'undefined' && window.location.hostname && window.location.hostname !== 'localhost') {
-     // Optional: If we want to dynamically use the current server's IP, we could uncomment this
-     // host = window.location.hostname;
+    host = window.location.hostname;
   }
-  
+
   const turnServer = `${host}:3478`;
 
   return {
     iceServers: [
-      // Google's public STUN servers
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
+      // Local site STUN server
+      { urls: `stun:${turnServer}` },
       // TURN server (local network cross-routing)
       { urls: `turn:${turnServer}`, username: TURN_USERNAME, credential: TURN_CREDENTIAL },
       { urls: `turn:${turnServer}?transport=udp`, username: TURN_USERNAME, credential: TURN_CREDENTIAL },
