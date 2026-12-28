@@ -12,6 +12,10 @@ README.md
 dist
 .replit
 .cache
+.local
+*.tar
+*.tar.gz
+*.zip
 uploads/*
 !uploads/.gitkeep
 certs/*
