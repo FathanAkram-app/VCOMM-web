@@ -8,6 +8,7 @@ const ACTION_LABELS: Record<string, string> = {
   LOGIN_FAILED: "Login gagal",
   CREATE_USER: "Tambah user",
   RESTORE_USER: "Pulihkan user",
+  UPDATE_USER: "Ubah data user",
   DELETE_USER: "Hapus user",
   DISABLE_USER: "Nonaktifkan akun",
   ENABLE_USER: "Aktifkan akun",
@@ -30,7 +31,10 @@ const ACTION_LABELS: Record<string, string> = {
 function detail(log: any): string {
   const data = log.newData ?? {};
   if (data.reason) return `NRP ${data.nrp}: ${data.reason}`;
-  if (data.nrp) return `${data.callsign ? `${data.callsign} · ` : ""}NRP ${data.nrp}`;
+  if (data.nrp) {
+    const who = `${data.callsign ? `${data.callsign} · ` : ""}NRP ${data.nrp}`;
+    return data.changed ? `${who} (diubah: ${data.changed.join(", ")})` : who;
+  }
   return data.callsign ?? data.key ?? data.rankCode ?? data.branchCode ?? `${log.targetTable ?? ""} #${log.targetId ?? "-"}`;
 }
 

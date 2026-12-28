@@ -40,6 +40,7 @@ export function createAdminRoutes(admin: AdminController, isAdmin: any): Router 
   router.post('/admin/users', guard, admin.createUser);
   router.post('/admin/users/bulk-delete', guard, admin.bulkDeleteUsers);
   router.post('/admin/users/bulk-restore', guard, admin.bulkRestoreUsers);
+  router.put('/admin/users/:id', guard, admin.editUser);
   router.put('/admin/users/:id/role', guard, admin.updateUserRole);
   router.put('/admin/users/:id/status', guard, admin.updateUserStatus);
   router.delete('/admin/users/:id', guard, admin.deleteUser);

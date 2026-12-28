@@ -54,9 +54,9 @@ class PresenceService {
     return sent;
   }
 
-  /** Ends every connection of a user (account disabled or deleted). */
-  disconnect(userId: number, message: string): void {
-    this.send(userId, { type: 'session_terminated', payload: { reason: 'account_disabled', message } });
+  /** Ends every connection of a user (account disabled or deleted, password changed). */
+  disconnect(userId: number, message: string, reason = 'account_disabled'): void {
+    this.send(userId, { type: 'session_terminated', payload: { reason, message } });
     this.clients?.get(userId)?.forEach((socket) => socket.close());
   }
 }

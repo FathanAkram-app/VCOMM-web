@@ -1,4 +1,5 @@
 import bcrypt from 'bcryptjs';
+import { nrpSchema } from '@shared/schema';
 import type { CMSStorage } from '../storage-cms';
 import { presenceService } from './presence.service';
 import {
@@ -6,6 +7,7 @@ import {
   createUserSchema,
   rankSchema,
   type CreateUserInput,
+  type UpdateUserInput,
   USER_ROLES,
 } from '../validators/admin.validator';
 
@@ -128,6 +130,57 @@ export class AdminService {
     return { id: user.id, outcome };
   }
 
+  /** Changes an account's data. A new password signs the user out everywhere. */
+  async editUser(id: number, input: UpdateUserInput, req: any) {
+    const target = await this.manageableTarget(req, id);
+    if (target.deletedAt) throw new AdminActionError(400, 'Pulihkan akun ini dulu sebelum mengubahnya');
+
+    const role = input.role ?? target.role ?? 'user';
+    if (role !== (target.role ?? 'user') && this.actorOf(req).role !== 'super_admin') {
+      throw new AdminActionError(403, 'Hanya Super Admin yang boleh mengubah role');
+    }
+    if (input.nrp !== target.nrp) {
+      nrpSchema.parse(input.nrp);
+      const other = await this.cms.findUserByNrp(input.nrp);
+      if (other) {
+        throw new AdminActionError(409, other.deletedAt
+          ? `NRP ${input.nrp} dipakai akun yang sudah dihapus`
+          : `NRP ${input.nrp} sudah terdaftar`);
+      }
+    }
+
+    const values = {
+      nrp: input.nrp,
+      callsign: input.callsign,
+      fullName: input.fullName || null,
+      rank: input.rank || null,
+      branch: input.branch || null,
+      role,
+    };
+    const changed: string[] = (Object.keys(values) as (keyof typeof values)[])
+      .filter((key) => (target[key] || null) !== values[key]);
+    const passwordChanged = input.password !== '';
+    if (passwordChanged) changed.push('password');
+    if (changed.length === 0) return { id: target.id, passwordChanged };
+
+    await this.cms.updateUser(target.id, {
+      ...values,
+      ...(passwordChanged
+        ? { password: await bcrypt.hash(input.password, 10), resetToken: null, resetTokenExpiry: null }
+        : {}),
+    });
+    if (passwordChanged) {
+      await this.signOutEverywhere(target.id, 'Password Anda diganti oleh admin. Silakan login ulang.', 'password_changed');
+    }
+    // The password itself is never written to the log
+    await this.log(req, 'UPDATE_USER', 'users', target.id, {
+      nrp: values.nrp, callsign: values.callsign, changed,
+      ...(values.nrp !== target.nrp ? { previousNrp: target.nrp } : {}),
+      ...(role !== target.role ? { previousRole: target.role } : {}),
+    });
+    return { id: target.id, passwordChanged };
+  }
+
   async updateUserRole(id: number, role: string, req: any) {
     if (this.actorOf(req).role !== 'super_admin') {
       throw new AdminActionError(403, 'Hanya Super Admin yang boleh mengubah role');
@@ -192,9 +245,9 @@ export class AdminService {
     return { restored, skipped };
   }
 
-  private async signOutEverywhere(userId: number, reason: string) {
+  private async signOutEverywhere(userId: number, message: string, reason?: string) {
     await this.revokeSessions(userId);
-    presenceService.disconnect(userId, reason);
+    presenceService.disconnect(userId, message, reason);
   }
 
   // ─── Ranks ───

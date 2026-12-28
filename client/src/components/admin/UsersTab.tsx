@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { RotateCcw, Trash2, UserPlus } from "lucide-react";
+import { Pencil, RotateCcw, Trash2, UserPlus } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -71,6 +71,7 @@ export default function UsersTab({ currentUser }: { currentUser: CurrentUser }) 
   const [branch, setBranch] = useState("all");
   const [rank, setRank] = useState("all");
   const [showAdd, setShowAdd] = useState(false);
+  const [editing, setEditing] = useState<AdminUserRow | null>(null);
 
   const deletedView = view === "deleted";
   const users = useQuery<AdminUserRow[]>({
@@ -240,11 +241,17 @@ export default function UsersTab({ currentUser }: { currentUser: CurrentUser }) 
                       )
                     ) : self ? <span className="text-gray-600">Hanya lihat</span> : (
                       manageable && (
-                        <Button size="sm" variant="outline" title="Hapus" aria-label={`Hapus ${u.callsign}`}
-                          className="border-red-400 bg-transparent text-red-400 hover:bg-red-900 hover:text-white"
-                          onClick={() => confirmRemove([u.id])}>
-                          <Trash2 className="w-4 h-4" />
-                        </Button>
+                        <div className="flex gap-2">
+                          <Button size="sm" variant="outline" title="Edit" aria-label={`Edit ${u.callsign}`}
+                            className={ghostButton} onClick={() => setEditing(u)}>
+                            <Pencil className="w-4 h-4" />
+                          </Button>
+                          <Button size="sm" variant="outline" title="Hapus" aria-label={`Hapus ${u.callsign}`}
+                            className="border-red-400 bg-transparent text-red-400 hover:bg-red-900 hover:text-white"
+                            onClick={() => confirmRemove([u.id])}>
+                            <Trash2 className="w-4 h-4" />
+                          </Button>
+                        </div>
                       )
                     )}
                   </td>
@@ -256,25 +263,47 @@ export default function UsersTab({ currentUser }: { currentUser: CurrentUser }) 
       </div>
       <ListState loading={users.isLoading} error={users.error} empty={filtered.length === 0} />
 
-      {showAdd && <AddUserDialog isSuperAdmin={isSuperAdmin} invalidate={lists} onClose={() => setShowAdd(false)} />}
+      {showAdd && <UserDialog isSuperAdmin={isSuperAdmin} invalidate={lists} onClose={() => setShowAdd(false)} />}
+      {editing && (
+        <UserDialog user={editing} isSuperAdmin={isSuperAdmin} invalidate={[...lists, "/api/all-users"]}
+          onClose={() => setEditing(null)} />
+      )}
     </Panel>
   );
 }
 
-function AddUserDialog({ isSuperAdmin, invalidate, onClose }: {
-  isSuperAdmin: boolean; invalidate: string[]; onClose: () => void;
+/** Keeps a stored value selectable when the Ranks / Branches list no longer offers it. */
+const withCurrent = (options: { value: string; label: string }[], current: string) =>
+  !current || options.some((o) => o.value === current) ? options : [{ value: current, label: current }, ...options];
+
+/** Adds a user, or edits one when `user` is given. */
+function UserDialog({ user, isSuperAdmin, invalidate, onClose }: {
+  user?: AdminUserRow; isSuperAdmin: boolean; invalidate: string[]; onClose: () => void;
 }) {
-  const [form, setForm] = useState({ nrp: "", callsign: "", fullName: "", password: "", rank: "", branch: "", role: "user" });
+  const [form, setForm] = useState({
+    nrp: user?.nrp ?? "", callsign: user?.callsign ?? "", fullName: user?.fullName ?? "", password: "",
+    rank: user?.rank ?? "", branch: user?.branch ?? "", role: user?.role ?? "user",
+  });
   const set = (key: keyof typeof form, value: string) => setForm((f) => ({ ...f, [key]: value }));
   const branches = useQuery<any[]>({ queryKey: ["/api/admin/branches"] });
   const ranks = useQuery<any[]>({ queryKey: ["/api/admin/ranks"] });
-  const rankOptions = (ranks.data ?? []).filter((r) => !form.branch || r.branch === form.branch);
+  const branchOptions = withCurrent(
+    (branches.data ?? []).map((b) => ({ value: b.branchName, label: b.branchName })), form.branch);
+  const rankOptions = withCurrent(
+    (ranks.data ?? []).filter((r) => !form.branch || r.branch === form.branch)
+      .map((r) => ({ value: r.rankName, label: `${r.rankName} (${r.branch})` })),
+    form.rank);
 
-  const create = useAdminAction<void, { outcome: string }>(
-    () => apiRequest("POST", "/api/admin/users", form),
+  const save = useAdminAction<void, { outcome?: string; passwordChanged?: boolean }>(
+    () => (user
+      ? apiRequest("PUT", `/api/admin/users/${user.id}`, form)
+      : apiRequest("POST", "/api/admin/users", form)),
     {
       invalidate,
-      success: (r) => (r.outcome === "restored" ? "Akun lama dengan NRP ini dipulihkan" : "User ditambahkan"),
+      success: (r) => {
+        if (user) return r.passwordChanged ? "Data dan password disimpan, user harus login ulang" : "Data user disimpan";
+        return r.outcome === "restored" ? "Akun lama dengan NRP ini dipulihkan" : "User ditambahkan";
+      },
       onDone: onClose,
     },
   );
@@ -282,11 +311,11 @@ function AddUserDialog({ isSuperAdmin, invalidate, onClose }: {
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[90vh] overflow-y-auto bg-[#1a1a1a] border-[#333] text-white">
-        <DialogHeader><DialogTitle className="text-[#8d9c6b]">Tambah User</DialogTitle></DialogHeader>
-        <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
+        <DialogHeader><DialogTitle className="text-[#8d9c6b]">{user ? `Edit User ${user.callsign}` : "Tambah User"}</DialogTitle></DialogHeader>
+        <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
           <div>
             <Label htmlFor="nrp">NRP (angka)</Label>
-            <Input id="nrp" required inputMode="numeric" pattern="\d{1,30}" value={form.nrp}
+            <Input id="nrp" required inputMode="numeric" pattern={form.nrp === user?.nrp ? undefined : "[0-9]{1,30}"} value={form.nrp}
               onChange={(e) => set("nrp", e.target.value.replace(/\D/g, ""))} className={inputClass} />
           </div>
           <div>
@@ -298,9 +327,13 @@ function AddUserDialog({ isSuperAdmin, invalidate, onClose }: {
             <Input id="fullName" value={form.fullName} onChange={(e) => set("fullName", e.target.value)} className={inputClass} />
           </div>
           <div>
-            <Label htmlFor="password">Password awal (min. 6)</Label>
-            <Input id="password" type="password" required minLength={6} autoComplete="new-password" value={form.password}
+            <Label htmlFor="password">{user ? "Password baru (min. 6)" : "Password awal (min. 6)"}</Label>
+            <Input id="password" type="password" required={!user} minLength={6} autoComplete="new-password" value={form.password}
+              placeholder={user ? "Kosongkan jika tidak diganti" : undefined}
               onChange={(e) => set("password", e.target.value)} className={inputClass} />
+            {user && form.password && (
+              <p className="mt-1 text-xs text-yellow-500">User ini akan logout dari semua perangkat dan login dengan password baru.</p>
+            )}
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -308,14 +341,14 @@ function AddUserDialog({ isSuperAdmin, invalidate, onClose }: {
               <select id="branch" className={`${selectClass} w-full`} value={form.branch}
                 onChange={(e) => setForm((f) => ({ ...f, branch: e.target.value, rank: "" }))}>
                 <option value="">-</option>
-                {(branches.data ?? []).map((b) => <option key={b.id} value={b.branchName}>{b.branchName}</option>)}
+                {branchOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
               </select>
             </div>
             <div>
               <Label htmlFor="rank">Pangkat</Label>
               <select id="rank" className={`${selectClass} w-full`} value={form.rank} onChange={(e) => set("rank", e.target.value)}>
                 <option value="">-</option>
-                {rankOptions.map((r) => <option key={r.id} value={r.rankName}>{r.rankName} ({r.branch})</option>)}
+                {rankOptions.map((o, i) => <option key={i} value={o.value}>{o.label}</option>)}
               </select>
             </div>
           </div>
@@ -327,7 +360,7 @@ function AddUserDialog({ isSuperAdmin, invalidate, onClose }: {
               </select>
             </div>
           )}
-          <Button type="submit" className={`w-full ${primaryButton}`} disabled={create.isPending}>Simpan</Button>
+          <Button type="submit" className={`w-full ${primaryButton}`} disabled={save.isPending}>Simpan</Button>
         </form>
       </DialogContent>
     </Dialog>

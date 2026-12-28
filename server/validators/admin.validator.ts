@@ -21,6 +21,16 @@ export const createUserSchema = z.object({
 });
 export type CreateUserInput = z.infer<typeof createUserSchema>;
 
+export const updateUserSchema = createUserSchema.extend({
+  // The numeric rule applies when the NRP is changed (AdminService): older accounts may hold letters
+  nrp: requiredText('NRP'),
+  // Empty keeps the current password
+  password: z.union([z.literal(''), createUserSchema.shape.password]).optional().default(''),
+  // Missing keeps the current role
+  role: z.enum(USER_ROLES).optional(),
+});
+export type UpdateUserInput = z.infer<typeof updateUserSchema>;
+
 const yesNo = z.preprocess(
   (v) => (typeof v === 'string' ? ['ya', 'y', 'true', '1', 'yes'].includes(v.trim().toLowerCase()) : v),
   z.boolean().default(false),

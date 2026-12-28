@@ -3,7 +3,7 @@ import { ZodError } from 'zod';
 import { AdminActionError, AdminService } from '../services/admin.service';
 import { AdminExcelService, EXCEL_RESOURCES, type ExcelResource } from '../services/admin-excel.service';
 import { ExcelFormatError } from '../services/excel.service';
-import { createUserSchema, idListSchema } from '../validators/admin.validator';
+import { createUserSchema, idListSchema, updateUserSchema } from '../validators/admin.validator';
 
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
@@ -69,6 +69,7 @@ export class AdminController {
   // Users
   getAllUsers = handle('memuat user', (req) => this.admin.listUsers(req.query.view === 'deleted'));
   createUser = handle('menambah user', (req) => this.admin.createUser(createUserSchema.parse(req.body), req));
+  editUser = handle('mengubah user', (req) => this.admin.editUser(idOf(req), updateUserSchema.parse(req.body), req));
   updateUserRole = handle('mengubah role', (req) => this.admin.updateUserRole(idOf(req), req.body.role, req));
   updateUserStatus = handle('mengubah status', (req) => this.admin.updateUserStatus(idOf(req), req.body.status, req));
   deleteUser = handle('menghapus user', async (req) => {
