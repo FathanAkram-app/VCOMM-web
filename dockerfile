@@ -20,7 +20,7 @@ COPY migrations /app/migrations
 
 # Copy and set permissions for entrypoint script
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
-RUN chmod +x /app/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /app/docker-entrypoint.sh
 
 # Install PostgreSQL client for migrations and ffmpeg for video thumbnails/compression
 RUN apt-get update && apt-get install -y postgresql-client ffmpeg && rm -rf /var/lib/apt/lists/*
