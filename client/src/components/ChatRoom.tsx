@@ -589,6 +589,9 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
   const { data: allUsers } = useQuery({
     queryKey: [`/api/all-users`],
     enabled: !!user && !isGroup,
+    // Also the source of the header's online/offline text, so it must not stay cached
+    refetchOnMount: 'always',
+    refetchInterval: 15000,
   });
 
   // Fetch conversation members
@@ -596,6 +599,27 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
     queryKey: [`/api/conversations/${chatId}/members`],
     enabled: !!chatId && !!user,
   });
+
+  // Presence of the other party in a direct chat: online means their app is connected right now
+  const partnerId = !isGroup && Array.isArray(conversationMembers)
+    ? conversationMembers.find((m: any) => m.userId !== user?.id)?.userId
+    : undefined;
+  // Blank until known; a deleted account is not in allUsers, so it reads as offline
+  const partnerStatus = !partnerId || !Array.isArray(allUsers)
+    ? '\u00a0'
+    : allUsers.find((u: any) => u.id === partnerId)?.status === 'online' ? 'Online' : 'Offline';
+
+  useEffect(() => {
+    if (!partnerId) return;
+    const onUserStatus = (event: Event) => {
+      const message = (event as CustomEvent).detail;
+      if (message?.type === 'user_status' && message.payload?.userId === partnerId) {
+        queryClient.invalidateQueries({ queryKey: ['/api/all-users'] });
+      }
+    };
+    window.addEventListener('websocket-message', onUserStatus);
+    return () => window.removeEventListener('websocket-message', onUserStatus);
+  }, [partnerId]);
 
   // Update chat data when chat changes
   useEffect(() => {
@@ -1038,7 +1062,7 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
                 {chatData?.name || 'Loading...'}
               </h3>
               <p className="text-xs text-gray-400">
-                {isGroup ? 'Grup Chat' : 'Online'}
+                {isGroup ? 'Grup Chat' : partnerStatus}
               </p>
             </div>
           </div>

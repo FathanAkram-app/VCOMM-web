@@ -15,7 +15,7 @@ export class UsersService {
     const users = await this.storage.getAllUsers();
     // Every logged-in user can read this list: never send password hashes or tokens
     return users.map(user => {
-      const { password, resetToken, resetTokenExpiry, gotifyClientToken, gotifyTokenUpdatedAt, ...safe } =
+      const { password, resetToken, resetTokenExpiry, gotifyClientToken, gotifyTokenUpdatedAt, lastSeenAt, deletedAt, ...safe } =
         this.enrichUserWithStatus(user);
       return safe;
     });
