@@ -17,6 +17,7 @@ import IncomingCallModal from '../components/IncomingCallModal';
 import GroupCall from '../components/GroupCall';
 import GroupVideoCallSimple from '../components/GroupVideoCallSimple';
 import CallHistory from '../components/CallHistory';
+import Admin from './Admin';
 import { useCall } from '../hooks/useCall';
 import { Separator } from "@/components/ui/separator";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -78,7 +79,7 @@ const PWAInstallButton = () => {
   );
 };
 
-export default function Chat() {
+export default function Chat({ initialView = 'chats' }: { initialView?: 'chats' | 'admin' }) {
   const [user, setUser] = useState<any>(null);
   const [, navigate] = useLocation();
   const { activeCall } = useCall();
@@ -103,7 +104,7 @@ export default function Chat() {
   const bottomRef = useRef<HTMLDivElement>(null);
   
   // View management
-  const [activeView, setActiveView] = useState<'chats' | 'calls' | 'lapsit' | 'personnel' | 'config'>('chats');
+  const [activeView, setActiveView] = useState<'chats' | 'calls' | 'lapsit' | 'personnel' | 'config' | 'admin'>(initialView);
   
   // Personnel state
   const [filterText, setFilterText] = useState("");
@@ -1242,7 +1243,7 @@ export default function Chat() {
       <div className="flex justify-between items-center p-3 bg-[#1a1a1a] border-b border-[#333] h-16">
         <div className="flex items-center">
           <img src={chatIcon} alt="NXZZ" className="h-8 w-8 mr-2" />
-          <h1 className="text-2xl font-bold text-[#8d9c6b]">NXZZ-VComm</h1>
+          <h1 className="text-2xl font-bold text-[#8d9c6b]">{menuConfig.app_name}</h1>
         </div>
         
         <div className="flex space-x-2">
@@ -1262,46 +1263,61 @@ export default function Chat() {
         {/* Sidebar */}
         <div className="hidden md:flex flex-col w-16 bg-[#1a1a1a] border-r border-[#333]">
           <div className="flex flex-col items-center space-y-6 mt-6">
-            <button 
-              className={`p-3 rounded-lg ${activeView === 'chats' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
-              onClick={handleShowChats}
-            >
-              <MessageSquare className="h-6 w-6" />
-            </button>
-            
-            <button 
-              className={`p-3 rounded-lg ${activeView === 'personnel' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
-              onClick={handleShowPersonnel}
-            >
-              <User className="h-6 w-6" />
-            </button>
-            
-            <button 
-              className={`p-3 rounded-lg ${activeView === 'calls' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
-              onClick={handleShowCalls}
-            >
-              <PhoneIcon className="h-6 w-6" />
-            </button>
-            
-            {/* <button 
-              className={`p-3 rounded-lg ${activeView === 'lapsit' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
-              onClick={handleShowLapsit}
-            >
-              <FileText className="h-6 w-6" />
-            </button> */}
-            
-            <button 
-              className={`p-3 rounded-lg ${activeView === 'config' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
-              onClick={handleShowConfig}
-            >
-              <Settings className="h-6 w-6" />
-            </button>
+            {menuConfig.menu_chat_enabled && (
+              <button
+                className={`p-3 rounded-lg ${activeView === 'chats' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
+                onClick={handleShowChats}
+                title="Chat"
+              >
+                <MessageSquare className="h-6 w-6" />
+              </button>
+            )}
+
+            {menuConfig.menu_personnel_enabled && (
+              <button
+                className={`p-3 rounded-lg ${activeView === 'personnel' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
+                onClick={handleShowPersonnel}
+                title="Personil"
+              >
+                <User className="h-6 w-6" />
+              </button>
+            )}
+
+            {menuConfig.menu_calls_enabled && (
+              <button
+                className={`p-3 rounded-lg ${activeView === 'calls' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
+                onClick={handleShowCalls}
+                title="Panggilan"
+              >
+                <PhoneIcon className="h-6 w-6" />
+              </button>
+            )}
+
+            {menuConfig.menu_lapsit_enabled && (
+              <button
+                className={`p-3 rounded-lg ${activeView === 'lapsit' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
+                onClick={handleShowLapsit}
+                title="Laporan Situasi"
+              >
+                <FileText className="h-6 w-6" />
+              </button>
+            )}
+
+            {menuConfig.menu_settings_enabled && (
+              <button
+                className={`p-3 rounded-lg ${activeView === 'config' ? 'bg-[#2d3328] text-[#8d9c6b]' : 'text-gray-500 hover:bg-[#262626]'}`}
+                onClick={handleShowConfig}
+                title="Pengaturan"
+              >
+                <Settings className="h-6 w-6" />
+              </button>
+            )}
 
             {/* Admin Button for Desktop */}
             {user && (user.role === 'admin' || user.role === 'super_admin') && (
-              <button 
-                className="p-3 rounded-lg text-orange-400 hover:bg-[#2d2121]"
-                onClick={() => window.location.href = '/admin'}
+              <button
+                className={`p-3 rounded-lg text-orange-400 ${activeView === 'admin' ? 'bg-[#2d3328]' : 'hover:bg-[#2d2121]'}`}
+                onClick={() => setActiveView('admin')}
                 title="Admin Dashboard"
               >
                 <Shield className="h-6 w-6" />
@@ -1371,8 +1387,8 @@ export default function Chat() {
           {/* Admin Menu - Show only for admin/super_admin */}
           {user && (user.role === 'admin' || user.role === 'super_admin') && (
             <button 
-              className={`p-3 rounded-lg text-orange-400 hover:text-orange-300`}
-              onClick={() => window.location.href = '/admin'}
+              className={`p-3 rounded-lg text-orange-400 hover:text-orange-300 ${activeView === 'admin' ? 'bg-[#2d3328]' : ''}`}
+              onClick={() => setActiveView('admin')}
               title="Admin Dashboard"
             >
               <Shield className="h-6 w-6" />
@@ -1382,6 +1398,13 @@ export default function Chat() {
         
         {/* Main View Area */}
         <div className="flex-1 flex flex-col bg-[#111]">
+          {/* Admin View (admin and super admin only) */}
+          {activeView === 'admin' && user && (user.role === 'admin' || user.role === 'super_admin') && (
+            <div className="flex-1 overflow-y-auto">
+              <Admin />
+            </div>
+          )}
+
           {/* Chat View */}
           {activeView === 'chats' && (
             <>

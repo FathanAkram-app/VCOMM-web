@@ -1,34 +1,30 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { IStorage } from '../storage';
 
+/**
+ * Admin or super admin. The role is read from the database on every request, so a change applies
+ * at once. The caller's row is kept on req.adminUser for the finer rules in AdminService.
+ */
 export function createIsAdminMiddleware(storage: IStorage) {
   return async (req: any, res: Response, next: NextFunction) => {
     try {
-      // Enhanced session validation
-      if (!req.session || !req.session.passport || !req.session.passport.user) {
-        console.log('[ADMIN ACCESS] No valid session found');
+      // Login stores the user in session.user (server/auth.ts)
+      const sessionUser = req.session?.user;
+      if (!sessionUser?.id) {
         return res.status(401).json({ message: 'Unauthorized - Session required' });
       }
 
-      const user = req.user?.claims || req.session?.user;
-      if (!user || !user.id) {
-        console.log('[ADMIN ACCESS] No user ID found in session');
-        return res.status(401).json({ message: 'Unauthorized - User ID required' });
+      const user = await storage.getUser(sessionUser.id);
+      if (!user || user.deletedAt || user.status === 'disabled') {
+        return res.status(401).json({ message: 'Unauthorized - Account not active' });
       }
 
-      // Get user data from database to check current role
-      const userRecord = await storage.getUser(user.id);
-      if (!userRecord) {
-        console.log('[ADMIN ACCESS] User not found in database:', user.id);
-        return res.status(401).json({ message: 'Unauthorized - User not found' });
-      }
-
-      if (userRecord.role !== 'admin' && userRecord.role !== 'super_admin') {
-        console.log('[ADMIN ACCESS] Insufficient privileges for user:', userRecord.callsign, 'Role:', userRecord.role);
+      if (user.role !== 'admin' && user.role !== 'super_admin') {
+        console.log(`[ADMIN ACCESS] Refused for ${user.callsign} (role ${user.role})`);
         return res.status(403).json({ message: 'Admin access required' });
       }
 
-      console.log('[ADMIN ACCESS] Authorized admin access for:', userRecord.callsign, 'Role:', userRecord.role);
+      req.adminUser = user;
       next();
     } catch (error) {
       console.error('Error checking admin status:', error);

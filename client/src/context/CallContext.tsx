@@ -1141,9 +1141,14 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }
   }, []); // Only run once on mount
 
-  // Simple WebSocket connection - no reconnection, just stable connection
+  // WebSocket connection; reconnects after a drop, so presence stays accurate
+  const [wsAttempt, setWsAttempt] = useState(0);
   useEffect(() => {
     if (!user) return;
+
+    let disposed = false;
+    let terminated = false; // the server ended this session on purpose: stay disconnected
+    let retry: number | undefined;
 
     console.log('[CallContext] Creating stable WebSocket for calls...');
     
@@ -1214,10 +1219,11 @@ export function CallProvider({ children }: { children: ReactNode }) {
         // Handle session termination (single session enforcement)
         if (message.type === 'session_terminated') {
           console.log('[CallContext] Session terminated:', message.payload);
-          alert('Sesi Anda telah dihentikan karena Anda login dari perangkat lain');
-          
+          terminated = true;
+          alert(message.payload?.message || 'Sesi Anda telah dihentikan karena Anda login dari perangkat lain');
+
           // Redirect to login page
-          window.location.href = '/api/login';
+          window.location.href = '/login';
           return;
         }
         
@@ -1415,6 +1421,9 @@ export function CallProvider({ children }: { children: ReactNode }) {
     websocket.onclose = () => {
       console.log('[CallContext] WebSocket disconnected');
       setWs(null);
+      if (!disposed && !terminated) {
+        retry = window.setTimeout(() => setWsAttempt((n) => n + 1), 5000);
+      }
     };
 
     websocket.onerror = (error) => {
@@ -1423,11 +1432,14 @@ export function CallProvider({ children }: { children: ReactNode }) {
     };
 
     return () => {
+      disposed = true;
+      window.clearTimeout(retry);
       if (websocket.readyState === WebSocket.OPEN || websocket.readyState === WebSocket.CONNECTING) {
         websocket.close();
       }
     };
-  }, [user]);
+    // Keyed on the id only: a refreshed profile must not drop the socket (and any live call)
+  }, [user?.id, wsAttempt]);
 
   const handleIncomingCall = (message: any) => {
     console.log('[CallContext] Incoming call from:', message.fromUserName);

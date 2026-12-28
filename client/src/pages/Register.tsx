@@ -15,7 +15,7 @@ import { useQuery } from "@tanstack/react-query";
 // Registration validation schema
 const registerSchema = z.object({
   callsign: z.string().min(3, "Callsign minimal 3 karakter").max(30, "Callsign maksimal 30 karakter"),
-  nrp: z.string().min(5, "NRP minimal 5 karakter").max(20, "NRP maksimal 20 karakter"),
+  nrp: z.string().min(5, "NRP minimal 5 karakter").max(20, "NRP maksimal 20 karakter").regex(/^\d+$/, "NRP harus berupa angka"),
   fullName: z.string().min(3, "Nama lengkap minimal 3 karakter").max(100, "Nama lengkap maksimal 100 karakter"),
   rank: z.string().min(1, "Pangkat diperlukan"),
   branch: z.string().min(1, "Satuan diperlukan"),

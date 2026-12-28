@@ -11,9 +11,14 @@ export class UsersService {
     this.getClients = getClients;
   }
 
-  async getAllUsers(): Promise<User[]> {
+  async getAllUsers() {
     const users = await this.storage.getAllUsers();
-    return users.map(user => this.enrichUserWithStatus(user));
+    // Every logged-in user can read this list: never send password hashes or tokens
+    return users.map(user => {
+      const { password, resetToken, resetTokenExpiry, gotifyClientToken, gotifyTokenUpdatedAt, ...safe } =
+        this.enrichUserWithStatus(user);
+      return safe;
+    });
   }
 
   async getUserById(userId: number): Promise<User | undefined> {

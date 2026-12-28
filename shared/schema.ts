@@ -42,6 +42,8 @@ export const users = pgTable("users", {
   resetTokenExpiry: timestamp("reset_token_expiry"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+  lastSeenAt: timestamp("last_seen_at"),            // last time the user had a live connection
+  deletedAt: timestamp("deleted_at"),               // soft delete: set = account removed by an admin
 });
 
 // FCM tokens table for push notifications
@@ -197,6 +199,7 @@ export const militaryRanks = pgTable("military_ranks", {
   isActive: boolean("is_active").default(true),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+  deletedAt: timestamp("deleted_at"),
 });
 
 // Military Branches Reference Table
@@ -209,6 +212,7 @@ export const militaryBranches = pgTable("military_branches", {
   isActive: boolean("is_active").default(true),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+  deletedAt: timestamp("deleted_at"),
 });
 
 // Military Units Reference Table
@@ -265,6 +269,9 @@ export type InsertSystemConfig = typeof systemConfig.$inferInsert;
 export type AdminLog = typeof adminLogs.$inferSelect;
 export type InsertAdminLog = typeof adminLogs.$inferInsert;
 
+// NRP is digits only (stored as text so leading zeros survive)
+export const nrpSchema = z.string().trim().regex(/^\d{1,30}$/, "NRP harus berupa angka");
+
 // Create schema for user registration
 export const registerUserSchema = createInsertSchema(users).pick({
   callsign: true,
@@ -273,7 +280,7 @@ export const registerUserSchema = createInsertSchema(users).pick({
   fullName: true,
   rank: true,
   branch: true,
-});
+}).extend({ nrp: nrpSchema });
 export type RegisterUser = z.infer<typeof registerUserSchema>;
 
 // Login schema - uses NRP as the unique login identifier

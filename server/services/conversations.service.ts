@@ -5,11 +5,26 @@ export class ConversationsService {
   constructor(private storage: IStorage) {}
 
   async getUserConversations(userId: number): Promise<Conversation[]> {
-    return await this.storage.getUserConversations(userId);
+    return await this.nameDeletedPartners(await this.storage.getUserConversations(userId), userId);
   }
 
-  async getConversationById(conversationId: number): Promise<Conversation | undefined> {
-    return await this.storage.getConversation(conversationId);
+  async getConversationById(conversationId: number, viewerId: number): Promise<Conversation | undefined> {
+    const conversation = await this.storage.getConversation(conversationId);
+    return conversation && (await this.nameDeletedPartners([conversation], viewerId))[0];
+  }
+
+  /**
+   * Web and mobile turn "Direct Chat X-Y" into a name by looking the partner up in /api/all-users,
+   * which leaves out deleted accounts: those chats are named here instead.
+   */
+  private async nameDeletedPartners<T extends Conversation>(list: T[], viewerId: number): Promise<T[]> {
+    return await Promise.all(list.map(async (conversation) => {
+      const match = !conversation.isGroup && conversation.name?.match(/^Direct Chat (\d+)-(\d+)$/);
+      if (!match) return conversation;
+      const partnerId = Number(match[1]) === viewerId ? Number(match[2]) : Number(match[1]);
+      const partner = await this.storage.getUser(partnerId);
+      return partner?.deletedAt ? { ...conversation, name: partner.callsign } : conversation;
+    }));
   }
 
   async createConversation(data: InsertConversation): Promise<Conversation> {

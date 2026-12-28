@@ -3,7 +3,7 @@ import { createServer, type Server } from "http";
 import { type Server as HttpsServer } from "https";
 import { storage } from "./storage";
 import { cmsStorage } from "./storage-cms";
-import { setupAuth, isAuthenticated, inMemoryUsers, inMemoryConversations, inMemoryConversationMembers, nextConversationId, inMemoryMessages, inMemoryConversationMessages, nextMessageId, AuthRequest } from "./auth";
+import { setupAuth, isAuthenticated, revokeUserSessions, inMemoryUsers, inMemoryConversations, inMemoryConversationMembers, nextConversationId, inMemoryMessages, inMemoryConversationMessages, nextMessageId, AuthRequest } from "./auth";
 import {
   WebSocketMessage,
   insertMessageSchema,
@@ -39,6 +39,10 @@ import { createCallHistoryRoutes } from "./routes/call-history.routes";
 import { AdminService } from "./services/admin.service";
 import { AdminController } from "./controllers/admin.controller";
 import { createAdminRoutes } from "./routes/admin.routes";
+import { createAppRoutes } from "./routes/app.routes";
+import { AdminExcelService } from "./services/admin-excel.service";
+import { AdminActionError } from "./services/admin.service";
+import { presenceService } from "./services/presence.service";
 import { LapsitService } from "./services/lapsit.service";
 import { LapsitController } from "./controllers/lapsit.controller";
 import { createLapsitRoutes } from "./routes/lapsit.routes";
@@ -94,8 +98,11 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
   const callHistoryService = new CallHistoryService(storage);
   const callHistoryController = new CallHistoryController(callHistoryService);
 
-  const adminService = new AdminService(cmsStorage);
-  const adminController = new AdminController(adminService);
+  // Adds any missing system_config keys (existing values are kept)
+  await cmsStorage.initializeDefaultConfigs();
+
+  const adminService = new AdminService(cmsStorage, revokeUserSessions);
+  const adminController = new AdminController(adminService, new AdminExcelService(cmsStorage, adminService));
 
   const lapsitService = new LapsitService(storage);
   const lapsitController = new LapsitController(lapsitService);
@@ -105,8 +112,23 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
   // Create isAdmin middleware
   const isAdmin = createIsAdminMiddleware(storage);
 
+  // An admin resets a password only for accounts they are allowed to manage
+  const canResetPassword = [
+    isAdmin,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        await adminService.manageableTarget(req, Number(req.body.targetUserId));
+        next();
+      } catch (error) {
+        if (error instanceof AdminActionError) return res.status(error.status).json({ message: error.message });
+        next(error);
+      }
+    },
+  ];
+
   // Mount routes (Messages routes will be mounted after WebSocket setup)
-  app.use('/api/auth', createAuthRoutes(authController));
+  app.use('/api/auth', createAuthRoutes(authController, canResetPassword));
+  app.use('/api', createAppRoutes(cmsStorage));
   app.use('/api', createUsersRoutes(usersController));
   app.use('/api', createConversationsRoutes(conversationsController));
   app.use('/api', createPublicRoutes(publicController));
@@ -155,6 +177,8 @@ export async function registerRoutes(app: Express, httpServer: Server | HttpsSer
 
   // Setup WebSocket server with modular handlers
   const { clients, sendToUser, broadcastToConversation, broadcastGroupUpdate, broadcastToAll, getActiveGroupCall } = setupWebSocketServer(httpServer, storage);
+
+  presenceService.initialize(clients);
 
   // Set clients provider in users service for dynamic status management
   usersService.setClientsProvider(() => clients);

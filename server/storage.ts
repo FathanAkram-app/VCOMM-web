@@ -21,7 +21,7 @@ import {
 } from "@shared/schema";
 import { db } from "./db";
 import { sql } from "drizzle-orm";
-import { eq, ne, and, or, not, inArray, desc, gte, exists } from "drizzle-orm";
+import { eq, ne, and, or, not, inArray, desc, gte, exists, isNull } from "drizzle-orm";
 
 // Storage interface
 export interface IStorage {
@@ -153,7 +153,8 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getAllUsers(): Promise<User[]> {
-    return await db.select().from(users);
+    // Soft-deleted accounts are left out of personnel lists (getUser still resolves their names)
+    return await db.select().from(users).where(isNull(users.deletedAt));
   }
 
   async isUserOnline(userId: number): Promise<boolean> {
@@ -1319,6 +1320,7 @@ export class DatabaseStorage implements IStorage {
     const result = await db
       .insert(lapsitReports)
       .values({
+        createdAt: new Date(),
         categoryId: reportData.categoryId,
         subCategoryId: reportData.subCategoryId,
         title: reportData.title,

@@ -1,43 +1,63 @@
-import { Router } from 'express';
+import { Router, type Request, type Response, type NextFunction } from 'express';
+import multer from 'multer';
 import { AdminController } from '../controllers/admin.controller';
 import { isAuthenticated } from '../auth';
 
-export function createAdminRoutes(adminController: AdminController, isAdmin: any): Router {
+// Import files stay in memory: they are read once and never written to /uploads
+const importUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
+
+function acceptImport(req: Request, res: Response, next: NextFunction) {
+  importUpload.single('file')(req, res, (error: unknown) => {
+    if (error) return res.status(400).json({ message: 'File ditolak (maksimal 5 MB, satu file .xlsx)' });
+    next();
+  });
+}
+
+export function createAdminRoutes(admin: AdminController, isAdmin: any): Router {
   const router = Router();
+  const guard = [isAuthenticated, isAdmin];
 
-  // Config Management
-  router.get('/admin/config', isAuthenticated, isAdmin, adminController.getAllConfigs);
-  router.put('/admin/config/:id', isAuthenticated, isAdmin, adminController.updateConfig);
+  // Config
+  router.get('/admin/config', guard, admin.getAllConfigs);
+  router.put('/admin/config/:id', guard, admin.updateConfig);
 
-  // Ranks Management
-  router.get('/admin/ranks', isAuthenticated, isAdmin, adminController.getAllRanks);
-  router.post('/admin/ranks', isAuthenticated, isAdmin, adminController.createRank);
-  router.put('/admin/ranks/:id', isAuthenticated, isAdmin, adminController.updateRank);
-  router.delete('/admin/ranks/:id', isAuthenticated, isAdmin, adminController.deleteRank);
+  // Ranks
+  router.get('/admin/ranks', guard, admin.getAllRanks);
+  router.post('/admin/ranks', guard, admin.createRank);
+  router.post('/admin/ranks/bulk-delete', guard, admin.bulkDeleteRanks);
+  router.put('/admin/ranks/:id', guard, admin.updateRank);
+  router.delete('/admin/ranks/:id', guard, admin.deleteRank);
 
-  // Branches Management
-  router.get('/admin/branches', isAuthenticated, isAdmin, adminController.getAllBranches);
-  router.post('/admin/branches', isAuthenticated, isAdmin, adminController.createBranch);
-  router.put('/admin/branches/:id', isAuthenticated, isAdmin, adminController.updateBranch);
-  router.delete('/admin/branches/:id', isAuthenticated, isAdmin, adminController.deleteBranch);
+  // Branches
+  router.get('/admin/branches', guard, admin.getAllBranches);
+  router.post('/admin/branches', guard, admin.createBranch);
+  router.post('/admin/branches/bulk-delete', guard, admin.bulkDeleteBranches);
+  router.put('/admin/branches/:id', guard, admin.updateBranch);
+  router.delete('/admin/branches/:id', guard, admin.deleteBranch);
 
-  // Users Management
-  router.get('/admin/users', isAuthenticated, isAdmin, adminController.getAllUsers);
-  router.put('/admin/users/:id/role', isAuthenticated, isAdmin, adminController.updateUserRole);
-  router.put('/admin/users/:id/status', isAuthenticated, isAdmin, adminController.updateUserStatus);
-  router.delete('/admin/users/:id', isAuthenticated, isAdmin, adminController.deleteUser);
+  // Users (finer rules, such as super admin only for roles, live in AdminService)
+  router.get('/admin/users', guard, admin.getAllUsers);
+  router.post('/admin/users', guard, admin.createUser);
+  router.post('/admin/users/bulk-delete', guard, admin.bulkDeleteUsers);
+  router.post('/admin/users/bulk-restore', guard, admin.bulkRestoreUsers);
+  router.put('/admin/users/:id/role', guard, admin.updateUserRole);
+  router.put('/admin/users/:id/status', guard, admin.updateUserStatus);
+  router.delete('/admin/users/:id', guard, admin.deleteUser);
 
   // Dashboard
-  router.get('/admin/dashboard/stats', isAuthenticated, isAdmin, adminController.getDashboardStats);
-  router.get('/admin/dashboard/health', isAuthenticated, isAdmin, adminController.getSystemHealth);
-  router.get('/admin/dashboard/security', isAuthenticated, isAdmin, adminController.getSecurityInfo);
+  router.get('/admin/dashboard/stats', guard, admin.getDashboardStats);
+  router.get('/admin/dashboard/health', guard, admin.getSystemHealth);
+  router.get('/admin/dashboard/security', guard, admin.getSecurityInfo);
+  router.get('/admin/logs', guard, admin.getAdminLogs);
 
-  // Logs
-  router.get('/admin/logs', isAuthenticated, isAdmin, adminController.getAdminLogs);
+  // Lapsit
+  router.get('/admin/lapsit', guard, admin.getAllLapsitReports);
+  router.delete('/admin/lapsit/:id', guard, admin.deleteLapsitReport);
 
-  // LAPSIT Management (Admin)
-  router.get('/admin/lapsit', isAuthenticated, isAdmin, adminController.getAllLapsitReports);
-  router.delete('/admin/lapsit/:id', isAuthenticated, isAdmin, adminController.deleteLapsitReport);
+  // Excel: users | ranks | branches | lapsit
+  router.get('/admin/excel/:resource/export', guard, admin.exportExcel);
+  router.get('/admin/excel/:resource/template', guard, admin.excelTemplate);
+  router.post('/admin/excel/:resource/import', guard, acceptImport, admin.importExcel);
 
   return router;
 }

@@ -922,6 +922,11 @@ export default function ChatRoom({ chatId, isGroup, onBack }: ChatRoomProps) {
             senderName = sender.callsign || sender.fullName || 'Unknown';
           }
         }
+        // Deleted accounts are not in allUsers; the conversation members still name them
+        if (senderName === 'Unknown' && Array.isArray(conversationMembers)) {
+          const member = conversationMembers.find((m: any) => m.userId === msg.senderId);
+          if (member) senderName = member.callsign || member.fullName || 'Unknown';
+        }
         
         groups[dateStr].push({
           id: msg.id || Math.random(),

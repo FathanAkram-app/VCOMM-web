@@ -6,6 +6,7 @@ import { WebSocketMessage } from '@shared/schema';
 import { AuthenticatedWebSocket, ClientsMap, SessionsMap, GroupCallsMap, OneOnOneCallsMap } from './utils/types';
 import { createBroadcastFunctions } from './utils/broadcast';
 import { createSendToUser } from './utils/send';
+import { presenceService } from '../services/presence.service';
 import { createAuthHandler } from './handlers/auth.handler';
 import { createTypingHandler } from './handlers/typing.handler';
 import { createCallHandlers } from './handlers/call.handler';
@@ -258,6 +259,9 @@ export function setupWebSocketServer(httpServer: Server | HttpsServer, storage: 
         const remainingClients = clients.get(ws.userId);
         if (!remainingClients || remainingClients.size === 0) {
           try {
+            // "Inactive since" on the admin Users tab counts from here
+            void presenceService.touch([ws.userId]);
+
             // We no longer update database status
             // await storage.updateUserStatus(ws.userId, 'offline');
 

@@ -1,39 +1,67 @@
-import { eq, desc, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { db } from "./db";
-import { 
-  militaryRanks, 
-  militaryBranches, 
-  militaryUnits, 
+import {
+  militaryRanks,
+  militaryBranches,
   systemConfig,
   adminLogs,
   users,
   messages,
   conversations,
-  conversationMembers,
   callHistory,
   lapsitReports,
+  lapsitCategories,
   type MilitaryRank,
   type InsertMilitaryRank,
   type MilitaryBranch,
   type InsertMilitaryBranch,
-  type MilitaryUnit,
-  type InsertMilitaryUnit,
   type SystemConfig,
   type InsertSystemConfig,
   type InsertAdminLog,
-  type LapsitReport
+  type UpsertUser,
 } from "@shared/schema";
 
+/** Columns an admin may see of a user (never the password hash or reset token). */
+const adminUserColumns = {
+  id: users.id,
+  callsign: users.callsign,
+  nrp: users.nrp,
+  fullName: users.fullName,
+  rank: users.rank,
+  branch: users.branch,
+  role: users.role,
+  status: users.status,
+  createdAt: users.createdAt,
+  updatedAt: users.updatedAt,
+  lastSeenAt: users.lastSeenAt,
+  deletedAt: users.deletedAt,
+};
+
+const LOGIN_ACTIONS = ["LOGIN_SUCCESS", "LOGIN_FAILED"];
+
+export const DEFAULT_CONFIGS: InsertSystemConfig[] = [
+  { configKey: "menu_chat_enabled", configValue: "true", configDescription: "Tampilkan menu Chat", configType: "boolean", category: "menu" },
+  { configKey: "menu_calls_enabled", configValue: "true", configDescription: "Tampilkan menu Panggilan", configType: "boolean", category: "menu" },
+  { configKey: "menu_personnel_enabled", configValue: "true", configDescription: "Tampilkan menu Personil", configType: "boolean", category: "menu" },
+  { configKey: "menu_settings_enabled", configValue: "true", configDescription: "Tampilkan menu Pengaturan", configType: "boolean", category: "menu" },
+  { configKey: "menu_lapsit_enabled", configValue: "false", configDescription: "Tampilkan menu Lapsit (Laporan Situasi) untuk user", configType: "boolean", category: "menu" },
+  { configKey: "cms_lapsit_management_enabled", configValue: "true", configDescription: "Tampilkan tab Lapsit di dashboard admin", configType: "boolean", category: "cms" },
+  { configKey: "app_name", configValue: "NXZZ-VComm", configDescription: "Nama aplikasi di header", configType: "string", category: "general" },
+  { configKey: "max_file_size_mb", configValue: "100", configDescription: "Ukuran maksimum file upload (MB, paling besar 100)", configType: "number", category: "feature" },
+];
+
 export class CMSStorage {
-  // Military Ranks Management
+  // ─── Ranks ───
   async getAllRanks(): Promise<MilitaryRank[]> {
-    return await db.select().from(militaryRanks).orderBy(militaryRanks.level);
+    return await db.select().from(militaryRanks)
+      .where(isNull(militaryRanks.deletedAt))
+      .orderBy(asc(militaryRanks.branch), asc(militaryRanks.level));
   }
 
-  async getRanksByBranch(branch: string): Promise<MilitaryRank[]> {
-    return await db.select().from(militaryRanks)
-      .where(eq(militaryRanks.branch, branch))
-      .orderBy(militaryRanks.level);
+  /** Includes soft-deleted rows: rank_code stays unique across them. */
+  async getRankByCode(code: string): Promise<MilitaryRank | undefined> {
+    const [rank] = await db.select().from(militaryRanks).where(eq(militaryRanks.rankCode, code));
+    return rank;
   }
 
   async createRank(data: InsertMilitaryRank): Promise<MilitaryRank> {
@@ -41,22 +69,31 @@ export class CMSStorage {
     return rank;
   }
 
-  async updateRank(id: number, data: Partial<InsertMilitaryRank>): Promise<MilitaryRank> {
-    const [rank] = await db
-      .update(militaryRanks)
+  async updateRank(id: number, data: Partial<InsertMilitaryRank>): Promise<MilitaryRank | undefined> {
+    const [rank] = await db.update(militaryRanks)
       .set({ ...data, updatedAt: new Date() })
       .where(eq(militaryRanks.id, id))
       .returning();
     return rank;
   }
 
-  async deleteRank(id: number): Promise<void> {
-    await db.delete(militaryRanks).where(eq(militaryRanks.id, id));
+  async softDeleteRanks(ids: number[]): Promise<MilitaryRank[]> {
+    return await db.update(militaryRanks)
+      .set({ deletedAt: new Date(), updatedAt: new Date() })
+      .where(and(inArray(militaryRanks.id, ids), isNull(militaryRanks.deletedAt)))
+      .returning();
   }
 
-  // Military Branches Management
+  // ─── Branches ───
   async getAllBranches(): Promise<MilitaryBranch[]> {
-    return await db.select().from(militaryBranches).orderBy(militaryBranches.branchName);
+    return await db.select().from(militaryBranches)
+      .where(isNull(militaryBranches.deletedAt))
+      .orderBy(militaryBranches.branchName);
+  }
+
+  async getBranchByCode(code: string): Promise<MilitaryBranch | undefined> {
+    const [branch] = await db.select().from(militaryBranches).where(eq(militaryBranches.branchCode, code));
+    return branch;
   }
 
   async createBranch(data: InsertMilitaryBranch): Promise<MilitaryBranch> {
@@ -64,45 +101,29 @@ export class CMSStorage {
     return branch;
   }
 
-  async updateBranch(id: number, data: Partial<InsertMilitaryBranch>): Promise<MilitaryBranch> {
-    const [branch] = await db
-      .update(militaryBranches)
+  async updateBranch(id: number, data: Partial<InsertMilitaryBranch>): Promise<MilitaryBranch | undefined> {
+    const [branch] = await db.update(militaryBranches)
       .set({ ...data, updatedAt: new Date() })
       .where(eq(militaryBranches.id, id))
       .returning();
     return branch;
   }
 
-  async deleteBranch(id: number): Promise<void> {
-    await db.delete(militaryBranches).where(eq(militaryBranches.id, id));
-  }
-
-  // Military Units Management
-  async getAllUnits(): Promise<MilitaryUnit[]> {
-    return await db.select().from(militaryUnits).orderBy(militaryUnits.unitName);
-  }
-
-  async createUnit(data: InsertMilitaryUnit): Promise<MilitaryUnit> {
-    const [unit] = await db.insert(militaryUnits).values(data).returning();
-    return unit;
-  }
-
-  async updateUnit(id: number, data: Partial<InsertMilitaryUnit>): Promise<MilitaryUnit> {
-    const [unit] = await db
-      .update(militaryUnits)
-      .set({ ...data, updatedAt: new Date() })
-      .where(eq(militaryUnits.id, id))
+  async softDeleteBranches(ids: number[]): Promise<MilitaryBranch[]> {
+    return await db.update(militaryBranches)
+      .set({ deletedAt: new Date(), updatedAt: new Date() })
+      .where(and(inArray(militaryBranches.id, ids), isNull(militaryBranches.deletedAt)))
       .returning();
-    return unit;
   }
 
-  async deleteUnit(id: number): Promise<void> {
-    await db.delete(militaryUnits).where(eq(militaryUnits.id, id));
-  }
-
-  // System Configuration Management
+  // ─── System configuration ───
   async getAllConfigs(): Promise<SystemConfig[]> {
     return await db.select().from(systemConfig).orderBy(systemConfig.category, systemConfig.configKey);
+  }
+
+  async getConfigById(id: number): Promise<SystemConfig | undefined> {
+    const [config] = await db.select().from(systemConfig).where(eq(systemConfig.id, id));
+    return config;
   }
 
   async getConfigByKey(key: string): Promise<SystemConfig | undefined> {
@@ -110,295 +131,164 @@ export class CMSStorage {
     return config;
   }
 
-  async createConfig(data: InsertSystemConfig): Promise<SystemConfig> {
-    const [config] = await db.insert(systemConfig).values(data).returning();
-    return config;
-  }
-
-  async updateConfig(id: number, data: Partial<InsertSystemConfig>): Promise<SystemConfig> {
-    const [config] = await db
-      .update(systemConfig)
-      .set({ ...data, updatedAt: new Date() })
+  async updateConfig(id: number, configValue: string): Promise<SystemConfig> {
+    const [config] = await db.update(systemConfig)
+      .set({ configValue, updatedAt: new Date() })
       .where(eq(systemConfig.id, id))
       .returning();
     return config;
   }
 
-  async updateConfigByKey(key: string, value: string): Promise<SystemConfig> {
-    const [config] = await db
-      .update(systemConfig)
-      .set({ configValue: value, updatedAt: new Date() })
-      .where(eq(systemConfig.configKey, key))
-      .returning();
-    return config;
+  /** Adds missing keys only; values an admin already changed are kept. */
+  async initializeDefaultConfigs(): Promise<void> {
+    await db.insert(systemConfig).values(DEFAULT_CONFIGS).onConflictDoNothing();
   }
 
-  async deleteConfig(id: number): Promise<void> {
-    await db.delete(systemConfig).where(eq(systemConfig.id, id));
-  }
-
-  // Admin Activity Logging
+  // ─── Admin log ───
   async logAdminActivity(data: InsertAdminLog): Promise<void> {
-    await db.insert(adminLogs).values(data);
+    // Timestamps are read as UTC; the column default would be the database's local time
+    await db.insert(adminLogs).values({ ...data, createdAt: new Date() });
   }
 
-  async getAdminLogs(limit: number = 100): Promise<any[]> {
-    return await db.select().from(adminLogs).orderBy(desc(adminLogs.createdAt)).limit(limit);
+  /** Changes made by admins (login events are listed separately). */
+  async getAdminLogs(limit = 100) {
+    return await this.queryLogs(sql`${adminLogs.action} not in ('LOGIN_SUCCESS', 'LOGIN_FAILED')`, limit);
   }
 
-  // Dashboard Statistics
-  async getDashboardStats(): Promise<any> {
-    const [
-      totalUsers,
-      onlineUsers,
-      totalMessages,
-      todayMessages,
-      totalCalls,
-      todayCallsResult,
-      totalConversations
-    ] = await Promise.all([
-      db.selectDistinct({ count: sql`count(*)` }).from(users),
-      db.selectDistinct({ count: sql`count(*)` }).from(users).where(eq(users.status, 'online')),
-      db.selectDistinct({ count: sql`count(*)` }).from(messages),
-      db.selectDistinct({ count: sql`count(*)` }).from(messages).where(sql`DATE(${messages.createdAt}) = CURRENT_DATE`),
-      db.selectDistinct({ count: sql`count(*)` }).from(callHistory),
-      db.selectDistinct({ count: sql`count(*)` }).from(callHistory).where(sql`DATE(${callHistory.createdAt}) = CURRENT_DATE`),
-      db.selectDistinct({ count: sql`count(*)` }).from(conversations)
-    ]);
+  async getSecurityEvents(limit = 100) {
+    return await this.queryLogs(inArray(adminLogs.action, LOGIN_ACTIONS), limit);
+  }
+
+  private async queryLogs(where: any, limit: number) {
+    return await db.select({
+      id: adminLogs.id,
+      adminId: adminLogs.adminId,
+      actorCallsign: users.callsign,
+      action: adminLogs.action,
+      targetTable: adminLogs.targetTable,
+      targetId: adminLogs.targetId,
+      newData: adminLogs.newData,
+      ipAddress: adminLogs.ipAddress,
+      createdAt: adminLogs.createdAt,
+    })
+      .from(adminLogs)
+      // admin_id is text; 'system' or an unknown NRP simply joins to nothing
+      .leftJoin(users, sql`${users.id}::text = ${adminLogs.adminId}`)
+      .where(where)
+      .orderBy(desc(adminLogs.createdAt), desc(adminLogs.id))
+      .limit(limit);
+  }
+
+  async getSecuritySummary() {
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const [failed] = await db.select({ count: sql<number>`count(*)::int` }).from(adminLogs)
+      .where(and(eq(adminLogs.action, "LOGIN_FAILED"), sql`${adminLogs.createdAt} >= ${since.toISOString()}`));
+    const [disabled] = await db.select({ count: sql<number>`count(*)::int` }).from(users)
+      .where(and(eq(users.status, "disabled"), isNull(users.deletedAt)));
+    const [deleted] = await db.select({ count: sql<number>`count(*)::int` }).from(users)
+      .where(isNotNull(users.deletedAt));
+    return { failedLogins24h: failed.count, disabledAccounts: disabled.count, deletedAccounts: deleted.count };
+  }
+
+  // ─── Dashboard ───
+  async getDashboardStats() {
+    const count = { count: sql<number>`count(*)::int` };
+    const [[totalUsers], [totalMessages], [todayMessages], [totalCalls], [todayCalls], [totalConversations]] =
+      await Promise.all([
+        db.select(count).from(users).where(isNull(users.deletedAt)),
+        db.select(count).from(messages),
+        db.select(count).from(messages).where(sql`DATE(${messages.createdAt}) = CURRENT_DATE`),
+        db.select(count).from(callHistory),
+        db.select(count).from(callHistory).where(sql`DATE(${callHistory.createdAt}) = CURRENT_DATE`),
+        db.select(count).from(conversations),
+      ]);
 
     return {
-      users: {
-        total: parseInt(totalUsers[0].count),
-        online: parseInt(onlineUsers[0].count),
-        offline: parseInt(totalUsers[0].count) - parseInt(onlineUsers[0].count)
-      },
-      messages: {
-        total: parseInt(totalMessages[0].count),
-        today: parseInt(todayMessages[0].count)
-      },
-      calls: {
-        total: parseInt(totalCalls[0].count),
-        today: parseInt(todayCallsResult[0].count)
-      },
-      conversations: {
-        total: parseInt(totalConversations[0].count)
-      }
+      users: { total: totalUsers.count },
+      messages: { total: totalMessages.count, today: todayMessages.count },
+      calls: { total: totalCalls.count, today: todayCalls.count },
+      conversations: { total: totalConversations.count },
     };
   }
 
-  // System Health Check
-  async getSystemHealth(): Promise<any> {
+  async getSystemHealth() {
+    const server = { status: "running", uptime: process.uptime(), memory: process.memoryUsage() };
     try {
-      // Test database connection
-      await db.selectDistinct({ test: sql`1` });
-      
-      // Get database size (PostgreSQL specific)
-      const dbSizeResult = await db.selectDistinct({ 
-        size: sql`pg_size_pretty(pg_database_size(current_database()))` 
-      });
-      
-      return {
-        database: {
-          status: 'healthy',
-          size: dbSizeResult[0]?.size || 'Unknown'
-        },
-        server: {
-          status: 'running',
-          uptime: process.uptime(),
-          memory: process.memoryUsage()
-        }
-      };
+      const result = await db.execute(sql`select pg_size_pretty(pg_database_size(current_database())) as size`);
+      return { database: { status: "healthy", size: String((result.rows[0] as any)?.size ?? "Unknown") }, server };
     } catch (error) {
-      return {
-        database: {
-          status: 'error',
-          error: error.message
-        },
-        server: {
-          status: 'running',
-          uptime: process.uptime(),
-          memory: process.memoryUsage()
-        }
-      };
+      console.error("[Health] Database check failed:", error);
+      return { database: { status: "error", size: "Unknown" }, server };
     }
   }
 
-  // Security Monitoring - Get recent failed login attempts
-  async getSecurityEvents(): Promise<any[]> {
-    return await db.select()
-      .from(adminLogs)
-      .where(sql`${adminLogs.action} LIKE '%LOGIN%' OR ${adminLogs.action} LIKE '%FAILED%'`)
-      .orderBy(desc(adminLogs.createdAt))
-      .limit(50);
+  // ─── Users ───
+  async listUsersForAdmin(deleted: boolean) {
+    return await db.select(adminUserColumns).from(users)
+      .where(deleted ? isNotNull(users.deletedAt) : isNull(users.deletedAt))
+      .orderBy(users.createdAt, users.id);
   }
 
-  // User Management Functions
-  async getAllUsersForAdmin(): Promise<any[]> {
+  async getUserForAdmin(id: number) {
+    const [user] = await db.select(adminUserColumns).from(users).where(eq(users.id, id));
+    return user;
+  }
+
+  /** Includes soft-deleted accounts: NRP stays unique across them. */
+  async findUserByNrp(nrp: string) {
+    const [user] = await db.select(adminUserColumns).from(users).where(eq(users.nrp, nrp));
+    return user;
+  }
+
+  async insertUser(values: UpsertUser) {
+    const [user] = await db.insert(users).values(values).returning(adminUserColumns);
+    return user;
+  }
+
+  async updateUser(id: number, values: Partial<UpsertUser>) {
+    const [user] = await db.update(users)
+      .set({ ...values, updatedAt: new Date() })
+      .where(eq(users.id, id))
+      .returning(adminUserColumns);
+    return user;
+  }
+
+  // ─── Lapsit ───
+  async getAllLapsitReports() {
     return await db.select({
-      id: users.id,
-      callsign: users.callsign,
-      nrp: users.nrp,
-      fullName: users.fullName,
-      rank: users.rank,
-      branch: users.branch,
-      role: users.role,
-      status: users.status,
-      createdAt: users.createdAt,
-      updatedAt: users.updatedAt
-    }).from(users).orderBy(users.createdAt);
-  }
-
-  async updateUserRole(userId: number, role: string): Promise<any> {
-    const [user] = await db
-      .update(users)
-      .set({ role, updatedAt: new Date() })
-      .where(eq(users.id, userId))
-      .returning();
-    return user;
-  }
-
-  async updateUserStatus(userId: number, status: string): Promise<any> {
-    const [user] = await db
-      .update(users)
-      .set({ status, updatedAt: new Date() })
-      .where(eq(users.id, userId))
-      .returning();
-    return user;
-  }
-
-  async deleteUser(userId: number): Promise<boolean> {
-    try {
-      // First, remove user from all conversations to avoid foreign key constraint
-      await db.delete(conversationMembers).where(eq(conversationMembers.userId, userId));
-      
-      // Delete user messages (mark as deleted from system user)
-      await db.update(messages)
-        .set({ 
-          senderId: 1, // System user ID
-          content: '[User Deleted]',
-          isDeleted: true 
-        })
-        .where(eq(messages.senderId, userId));
-      
-      // Finally delete the user
-      await db.delete(users).where(eq(users.id, userId));
-      return true;
-    } catch (error) {
-      console.error('Error deleting user:', error);
-      // If deletion still fails, disable user instead
-      try {
-        await this.disableUser(userId);
-        console.log(`User ${userId} disabled instead of deleted due to constraints`);
-        return true;
-      } catch (disableError) {
-        console.error('Error disabling user as fallback:', disableError);
-        throw error;
-      }
-    }
-  }
-
-  async disableUser(userId: number): Promise<any> {
-    const [user] = await db
-      .update(users)
-      .set({ status: 'disabled', updatedAt: new Date() })
-      .where(eq(users.id, userId))
-      .returning();
-    return user;
-  }
-
-  // Initialize default system configurations
-  async initializeDefaultConfigs(): Promise<void> {
-    const defaultConfigs = [
-      {
-        configKey: 'menu_chat_enabled',
-        configValue: 'true',
-        configDescription: 'Enable/disable Chat menu in navigation',
-        configType: 'boolean',
-        category: 'menu'
-      },
-      {
-        configKey: 'menu_calls_enabled',
-        configValue: 'true',
-        configDescription: 'Enable/disable Calls menu in navigation',
-        configType: 'boolean',
-        category: 'menu'
-      },
-      {
-        configKey: 'menu_personnel_enabled',
-        configValue: 'true',
-        configDescription: 'Enable/disable Personnel menu in navigation',
-        configType: 'boolean',
-        category: 'menu'
-      },
-      {
-        configKey: 'menu_settings_enabled',
-        configValue: 'true',
-        configDescription: 'Enable/disable Settings menu in navigation',
-        configType: 'boolean',
-        category: 'menu'
-      },
-      {
-        configKey: 'menu_lapsit_enabled',
-        configValue: 'false',
-        configDescription: 'Enable/disable Lapsit (Situation Report) menu in navigation',
-        configType: 'boolean',
-        category: 'menu'
-      },
-      {
-        configKey: 'cms_lapsit_management_enabled',
-        configValue: 'true',
-        configDescription: 'Enable/disable Lapsit management tab in CMS dashboard',
-        configType: 'boolean',
-        category: 'cms'
-      },
-      {
-        configKey: 'app_name',
-        configValue: 'NXZZ-VComm',
-        configDescription: 'Application name displayed in header',
-        configType: 'string',
-        category: 'general'
-      },
-      {
-        configKey: 'max_file_size_mb',
-        configValue: '10',
-        configDescription: 'Maximum file upload size in MB',
-        configType: 'number',
-        category: 'feature'
-      }
-    ];
-
-    for (const config of defaultConfigs) {
-      const existing = await this.getConfigByKey(config.configKey);
-      if (!existing) {
-        await this.createConfig(config);
-      }
-    }
-  }
-
-  // Lapsit Management Functions
-  async getAllLapsitReports(): Promise<any[]> {
-    try {
-      return await db.select({
-        id: lapsitReports.id,
-        reporterId: lapsitReports.reportedById,
-        reporterName: users.callsign,
-        category: lapsitReports.title,
-        subcategory: lapsitReports.status,
-        location: lapsitReports.location,
-        priority: lapsitReports.priority,
-        details: lapsitReports.content,
-        attachmentUrl: lapsitReports.attachmentUrl,
-        attachmentName: lapsitReports.attachmentName,
-        createdAt: lapsitReports.createdAt
-      })
+      id: lapsitReports.id,
+      reporterId: lapsitReports.reportedById,
+      reporterName: users.callsign,
+      reporterNrp: users.nrp,
+      categoryName: lapsitCategories.name,
+      title: lapsitReports.title,
+      status: lapsitReports.status,
+      priority: lapsitReports.priority,
+      classification: lapsitReports.classification,
+      location: lapsitReports.location,
+      details: lapsitReports.content,
+      attachmentUrl: lapsitReports.attachmentUrl,
+      attachmentName: lapsitReports.attachmentName,
+      createdAt: lapsitReports.createdAt,
+    })
       .from(lapsitReports)
       .leftJoin(users, eq(lapsitReports.reportedById, users.id))
+      .leftJoin(lapsitCategories, eq(lapsitReports.categoryId, lapsitCategories.id))
       .orderBy(desc(lapsitReports.createdAt));
-    } catch (error) {
-      console.error('Error fetching lapsit reports:', error);
-      // Return empty array if table doesn't exist or other error
-      return [];
-    }
+  }
+
+  async getLapsitCategories() {
+    return await db.select().from(lapsitCategories);
+  }
+
+  async createLapsitCategory(name: string, createdById: number) {
+    const [category] = await db.insert(lapsitCategories).values({ name, createdById }).returning();
+    return category;
+  }
+
+  async insertLapsitReport(values: typeof lapsitReports.$inferInsert) {
+    const [report] = await db.insert(lapsitReports).values({ ...values, createdAt: new Date() }).returning();
+    return report;
   }
 
   async deleteLapsitReport(reportId: number): Promise<void> {

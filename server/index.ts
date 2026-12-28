@@ -4,6 +4,7 @@ import https from "https";
 import { registerRoutes } from "./routes";
 import { setupVite, serveStatic, log } from "./vite";
 import { createHttpsServer } from "./https-config";
+import { ensureSchema } from "./ensure-schema";
 import * as dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
@@ -103,6 +104,8 @@ app.use((req, res, next) => {
       finalServer = createServer(app);
       console.log('🌐 Using HTTP (HTTPS not enabled and no mkcert certificates found)');
     }
+
+    await ensureSchema();
 
     // Attach routes + the WebSocket server to the server that will actually listen.
     await registerRoutes(app, finalServer);

@@ -4,6 +4,7 @@ import bcrypt from 'bcryptjs';
 import connectPg from 'connect-pg-simple';
 import crypto from 'crypto';
 import { storage } from './storage';
+import { cmsStorage } from './storage-cms';
 import { loginSchema, registerUserSchema } from '@shared/schema';
 import { gotifyService } from './services/gotify.service';
 
@@ -22,6 +23,37 @@ export interface AuthRequest extends Request {
   session: session.Session & Partial<session.SessionData>;
 }
 
+// Explicit store so an admin can end a user's sessions (disable / delete account)
+const sessionStore = new session.MemoryStore();
+
+/** Ends every REST session of a user, on all devices. */
+export function revokeUserSessions(userId: number): Promise<void> {
+  return new Promise((resolve) => {
+    sessionStore.all((err, all) => {
+      if (err || !all) return resolve();
+      const sids = Object.entries(all)
+        .filter(([, sess]) => (sess as session.SessionData).user?.id === userId)
+        .map(([sid]) => sid);
+      if (sids.length === 0) return resolve();
+      let pending = sids.length;
+      for (const sid of sids) sessionStore.destroy(sid, () => { if (--pending === 0) resolve(); });
+    });
+  });
+}
+
+// Login attempts are listed on the admin Security tab; a logging problem must not block logins
+function recordLogin(req: Request, action: 'LOGIN_SUCCESS' | 'LOGIN_FAILED', nrp: string, userId?: number, reason?: string) {
+  cmsStorage.logAdminActivity({
+    adminId: userId ? String(userId) : 'anonymous',
+    action,
+    targetTable: 'users',
+    targetId: userId ? String(userId) : null,
+    newData: { nrp: nrp.slice(0, 50), ...(reason ? { reason } : {}) },
+    ipAddress: req.ip,
+    userAgent: req.get('User-Agent'),
+  }).catch((error) => console.warn('[Auth] Failed to record login event:', error));
+}
+
 export function getSession() {
   const sessionTtl = 7 * 24 * 60 * 60 * 1000; // 1 week
 
@@ -30,7 +62,7 @@ export function getSession() {
 
   return session({
     secret: process.env.SESSION_SECRET || 'vcomm-military-secret-key',
-    // store: undefined will use default MemoryStore
+    store: sessionStore,
     resave: true,
     saveUninitialized: true,
     cookie: {
@@ -112,7 +144,8 @@ export async function setupAuth(app: express.Express) {
 
       if (!parseResult.success) {
         return res.status(400).json({
-          message: "Invalid registration data",
+          // Apps show only this message, so name the NRP rule when that is what failed
+          message: parseResult.error.issues.find((i) => i.path[0] === 'nrp')?.message ?? "Invalid registration data",
           errors: parseResult.error.format()
         });
       }
@@ -226,15 +259,24 @@ export async function setupAuth(app: express.Express) {
         user = Array.from(inMemoryUsers.values()).find(u => u.nrp === nrp);
       }
 
-      if (!user) {
+      if (!user || user.deletedAt) {
+        recordLogin(req, 'LOGIN_FAILED', nrp, undefined, 'NRP tidak terdaftar');
         return res.status(401).json({ message: "Invalid credentials" });
       }
 
       // Verify password
       const passwordMatch = await bcrypt.compare(password, user.password);
       if (!passwordMatch) {
+        recordLogin(req, 'LOGIN_FAILED', nrp, user.id, 'Password salah');
         return res.status(401).json({ message: "Invalid credentials" });
       }
+
+      // Checked after the password, so it reveals nothing to someone guessing
+      if (user.status === 'disabled') {
+        recordLogin(req, 'LOGIN_FAILED', nrp, user.id, 'Akun dinonaktifkan');
+        return res.status(403).json({ message: "Akun dinonaktifkan oleh admin" });
+      }
+      recordLogin(req, 'LOGIN_SUCCESS', nrp, user.id);
 
       // Store user in session
       req.session.user = {
@@ -278,15 +320,7 @@ export async function setupAuth(app: express.Express) {
       // Return user without password
       const { password: _, ...userWithoutPassword } = user;
 
-      // Check if user is super admin for redirect
-      if (user.role === 'super_admin') {
-        res.json({
-          ...userWithoutPassword,
-          redirectTo: '/superadmin'
-        });
-      } else {
-        res.json(userWithoutPassword);
-      }
+      res.json(userWithoutPassword);
     } catch (error) {
       console.error('Login error:', error);
       res.status(500).json({ message: "Failed to login" });
@@ -302,8 +336,9 @@ export async function setupAuth(app: express.Express) {
         return res.status(401).json({ message: "User not found" });
       }
 
-      // Return user without password
-      const { password, ...userWithoutPassword } = user;
+      // Return user without password. Presence columns are left out: they change all the time and
+      // would make the client think the profile changed.
+      const { password, lastSeenAt, deletedAt, ...userWithoutPassword } = user;
       res.json(userWithoutPassword);
     } catch (error) {
       console.error('Get user error:', error);

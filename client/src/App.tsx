@@ -1,4 +1,4 @@
-import { Switch, Route } from "wouter";
+import { Switch, Route, Redirect } from "wouter";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { queryClient } from "@/lib/queryClient";
 import { Toaster } from "@/components/ui/toaster";
@@ -8,8 +8,6 @@ import Login from "@/pages/Login";
 import Register from "@/pages/Register";
 import Chat from "@/pages/Chat";
 import Settings from "@/pages/Settings";
-import Admin from "@/pages/Admin";
-import SuperAdmin from "@/pages/SuperAdmin";
 import NotFound from "@/pages/not-found";
 import AudioCall from "@/components/AudioCall";
 import VideoCall from "@/components/VideoCall";
@@ -73,59 +71,6 @@ function AdminGuard({ children }: { children: React.ReactNode }) {
   return isAuthorized ? children : null;
 }
 
-// Super Admin Guard Component
-function SuperAdminGuard({ children }: { children: React.ReactNode }) {
-  const [isAuthorized, setIsAuthorized] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
-
-  useEffect(() => {
-    async function checkSuperAdminAuth() {
-      try {
-        const response = await fetch('/api/auth/user', {
-          credentials: 'include'
-        });
-        
-        if (!response.ok) {
-          alert('Anda belum login. Silakan login terlebih dahulu.');
-          window.location.href = '/login';
-          return;
-        }
-        
-        const userData = await response.json();
-        
-        if (!userData || userData.role !== 'super_admin') {
-          alert('Akses ditolak. Anda tidak memiliki hak akses Super Admin.');
-          window.location.href = '/';
-          return;
-        }
-        
-        setIsAuthorized(true);
-      } catch (error) {
-        console.error('Error checking super admin auth:', error);
-        alert('Terjadi kesalahan saat memeriksa akses. Silakan login ulang.');
-        window.location.href = '/login';
-      } finally {
-        setIsLoading(false);
-      }
-    }
-    
-    checkSuperAdminAuth();
-  }, []);
-  
-  if (isLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[#171717]">
-        <div className="flex flex-col items-center space-y-4">
-          <div className="w-10 h-10 border-4 border-[#8d9c6b] border-t-transparent rounded-full animate-spin"></div>
-          <p className="text-lg font-medium text-[#8d9c6b]">VERIFYING SUPER ADMIN ACCESS...</p>
-        </div>
-      </div>
-    );
-  }
-  
-  return isAuthorized ? children : null;
-}
-
 // Komponen sederhana untuk mengecek login
 function AuthCheck({ children }: { children: React.ReactNode }) {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
@@ -139,13 +84,8 @@ function AuthCheck({ children }: { children: React.ReactNode }) {
         });
         
         if (response.ok) {
-          const userData = await response.json();
           setIsLoggedIn(true);
           
-          // Auto-redirect super admin to dashboard
-          if (userData.role === 'super_admin' && window.location.pathname === '/') {
-            window.location.href = '/superadmin';
-          }
         } else {
           setIsLoggedIn(false);
           // Redirect to login if needed
@@ -229,18 +169,19 @@ function Router() {
         </AuthCheck>
       </Route>
       <Route path="/admin">
+        {/* CallProvider sits at the same depth as on /chat and /audio-call: a call started
+            here must survive the switch to the call screen */}
         <AuthCheck>
-          <AdminGuard>
-            <Admin />
-          </AdminGuard>
+          <CallProvider>
+            <AdminGuard>
+              <Chat initialView="admin" />
+            </AdminGuard>
+          </CallProvider>
         </AuthCheck>
       </Route>
+      {/* Old address of the super admin page */}
       <Route path="/superadmin">
-        <AuthCheck>
-          <SuperAdminGuard>
-            <SuperAdmin />
-          </SuperAdminGuard>
-        </AuthCheck>
+        <Redirect to="/admin" />
       </Route>
       <Route path="/">
         <Login />

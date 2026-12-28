@@ -6,6 +6,7 @@ export interface MenuConfig {
   menu_personnel_enabled: boolean;
   menu_settings_enabled: boolean;
   menu_lapsit_enabled: boolean;
+  app_name: string;
 }
 
 export function useMenuConfig() {
@@ -21,6 +22,7 @@ export function useMenuConfig() {
       menu_personnel_enabled: true,
       menu_settings_enabled: true,
       menu_lapsit_enabled: false,
+      app_name: "NXZZ-VComm",
     },
     isLoading,
   };

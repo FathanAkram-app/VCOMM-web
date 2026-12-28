@@ -5,6 +5,7 @@ import multer from 'multer';
 import { Request, Response, NextFunction } from 'express';
 import sharp from 'sharp';
 import ffmpeg from 'fluent-ffmpeg';
+import { cmsStorage } from './storage-cms';
 
 // Pastikan folder uploads ada
 const uploadDir = path.join(process.cwd(), 'uploads');
@@ -392,6 +393,20 @@ export const shouldCompressVideoServer = async (filePath: string): Promise<boole
 
 // Middleware untuk kompresi media setelah upload
 export const compressUploadedMedia = async (req: any, res: any, next: any) => {
+  // Limit set on the admin Config tab (multer above keeps the 100 MB ceiling)
+  if (req.file) {
+    try {
+      const config = await cmsStorage.getConfigByKey('max_file_size_mb');
+      const maxMb = Number(config?.configValue);
+      if (maxMb > 0 && req.file.size > maxMb * 1024 * 1024) {
+        fs.unlink(req.file.path, () => {});
+        return res.status(400).json({ message: `Ukuran file maksimum ${maxMb}MB` });
+      }
+    } catch (error) {
+      console.warn('[Uploads] Could not read max_file_size_mb:', error);
+    }
+  }
+
   if (!req.file) {
     return next();
   }

@@ -2,6 +2,7 @@ import { WebSocket } from 'ws';
 import { IStorage } from '../../storage';
 import { AuthenticatedWebSocket, ClientsMap, SessionsMap } from '../utils/types';
 import { WebSocketMessage } from '@shared/schema';
+import { presenceService } from '../../services/presence.service';
 
 export function createAuthHandler(
   storage: IStorage,
@@ -10,8 +11,20 @@ export function createAuthHandler(
   broadcastToAll: (message: WebSocketMessage, excludeUserId?: number) => void
 ) {
   return async function handleAuth(ws: AuthenticatedWebSocket, data: any) {
-    const { userId, source = 'foreground' } = data.payload;
-    if (!userId) return;
+    const { source = 'foreground' } = data.payload;
+    const userId = Number(data.payload.userId);
+    if (!Number.isInteger(userId) || userId <= 0) return;
+
+    // Disabled and deleted accounts may not connect
+    const account = await storage.getUser(userId);
+    if (!account || account.deletedAt || account.status === 'disabled') {
+      ws.send(JSON.stringify({
+        type: 'session_terminated',
+        payload: { reason: 'account_disabled', message: 'Akun tidak aktif. Hubungi admin.' }
+      }));
+      ws.close();
+      return;
+    }
 
     // Validate source
     const connectionSource = (source === 'background') ? 'background' : 'foreground';
@@ -65,6 +78,7 @@ export function createAuthHandler(
     ws.userId = userId;
     ws.source = connectionSource;
     userClients.set(connectionSource, ws);
+    void presenceService.touch([userId]);
     userSessions.set(connectionSource, {
       sessionId,
       timestamp: Date.now(),

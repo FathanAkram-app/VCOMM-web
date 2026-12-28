@@ -1,242 +1,105 @@
 import { Request, Response } from 'express';
-import { AdminService } from '../services/admin.service';
+import { ZodError } from 'zod';
+import { AdminActionError, AdminService } from '../services/admin.service';
+import { AdminExcelService, EXCEL_RESOURCES, type ExcelResource } from '../services/admin-excel.service';
+import { ExcelFormatError } from '../services/excel.service';
+import { createUserSchema, idListSchema } from '../validators/admin.validator';
+
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+/** Runs an action and turns refusals into readable answers. */
+const handle = (label: string, action: (req: any, res: Response) => Promise<unknown>) =>
+  async (req: Request, res: Response): Promise<void> => {
+    try {
+      const result = await action(req, res);
+      if (!res.headersSent) res.json(result ?? { message: 'OK' });
+    } catch (error) {
+      if (error instanceof AdminActionError) {
+        res.status(error.status).json({ message: error.message });
+      } else if (error instanceof ZodError) {
+        res.status(400).json({ message: error.errors.map((e) => e.message).join('; ') });
+      } else if (error instanceof ExcelFormatError) {
+        res.status(400).json({ message: error.message });
+      } else {
+        console.error(`[Admin] ${label} failed:`, error);
+        res.status(500).json({ message: `Gagal: ${label}` });
+      }
+    }
+  };
+
+const idOf = (req: Request) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) throw new AdminActionError(400, 'ID tidak valid');
+  return id;
+};
+
+const resourceOf = (req: Request): ExcelResource => {
+  const resource = req.params.resource as ExcelResource;
+  if (!EXCEL_RESOURCES.includes(resource)) throw new AdminActionError(404, 'Data tidak dikenal');
+  return resource;
+};
+
+const sendWorkbook = (res: Response, name: string, buffer: Buffer) => {
+  res.setHeader('Content-Type', XLSX_TYPE);
+  res.setHeader('Content-Disposition', `attachment; filename="${name}.xlsx"`);
+  res.send(buffer);
+};
 
 export class AdminController {
-  constructor(private adminService: AdminService) {}
+  constructor(private admin: AdminService, private excel: AdminExcelService) {}
 
-  private getAdminId(req: any): number {
-    const user = req.user?.claims || req.session?.user;
-    return user.id || user.sub;
-  }
+  // Config
+  getAllConfigs = handle('memuat konfigurasi', () => this.admin.getConfigs());
+  updateConfig = handle('menyimpan konfigurasi', (req) => this.admin.updateConfig(idOf(req), req.body.configValue, req));
 
-  // Config Management
-  getAllConfigs = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const configs = await this.adminService.getAllConfigs();
-      return res.json(configs);
-    } catch (error) {
-      console.error('Error fetching configs:', error);
-      return res.status(500).json({ message: 'Failed to fetch configurations' });
-    }
-  };
+  // Ranks
+  getAllRanks = handle('memuat pangkat', () => this.admin.getRanks());
+  createRank = handle('menambah pangkat', (req) => this.admin.createRank(req.body, req));
+  updateRank = handle('mengubah pangkat', (req) => this.admin.updateRank(idOf(req), req.body, req));
+  deleteRank = handle('menghapus pangkat', (req) => this.admin.deleteRanks([idOf(req)], req));
+  bulkDeleteRanks = handle('menghapus pangkat', (req) => this.admin.deleteRanks(idListSchema.parse(req.body).ids, req));
 
-  updateConfig = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const { configValue } = req.body;
-      const adminId = this.getAdminId(req);
+  // Branches
+  getAllBranches = handle('memuat kesatuan', () => this.admin.getBranches());
+  createBranch = handle('menambah kesatuan', (req) => this.admin.createBranch(req.body, req));
+  updateBranch = handle('mengubah kesatuan', (req) => this.admin.updateBranch(idOf(req), req.body, req));
+  deleteBranch = handle('menghapus kesatuan', (req) => this.admin.deleteBranches([idOf(req)], req));
+  bulkDeleteBranches = handle('menghapus kesatuan', (req) => this.admin.deleteBranches(idListSchema.parse(req.body).ids, req));
 
-      const config = await this.adminService.updateConfig(parseInt(id), configValue, adminId, req);
-      return res.json(config);
-    } catch (error) {
-      console.error('Error updating config:', error);
-      return res.status(500).json({ message: 'Failed to update configuration' });
-    }
-  };
+  // Users
+  getAllUsers = handle('memuat user', (req) => this.admin.listUsers(req.query.view === 'deleted'));
+  createUser = handle('menambah user', (req) => this.admin.createUser(createUserSchema.parse(req.body), req));
+  updateUserRole = handle('mengubah role', (req) => this.admin.updateUserRole(idOf(req), req.body.role, req));
+  updateUserStatus = handle('mengubah status', (req) => this.admin.updateUserStatus(idOf(req), req.body.status, req));
+  deleteUser = handle('menghapus user', async (req) => {
+    const result = await this.admin.deleteUsers([idOf(req)], req);
+    if (result.skipped.length > 0) throw new AdminActionError(400, result.skipped[0].reason);
+    return result;
+  });
+  bulkDeleteUsers = handle('menghapus user', (req) => this.admin.deleteUsers(idListSchema.parse(req.body).ids, req));
+  bulkRestoreUsers = handle('memulihkan user', (req) => this.admin.restoreUsers(idListSchema.parse(req.body).ids, req));
 
-  // Ranks Management
-  getAllRanks = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const ranks = await this.adminService.getAllRanks();
-      return res.json(ranks);
-    } catch (error) {
-      console.error('Error fetching ranks:', error);
-      return res.status(500).json({ message: 'Failed to fetch ranks' });
-    }
-  };
+  // Dashboard, security, logs
+  getDashboardStats = handle('memuat statistik', () => this.admin.getDashboardStats());
+  getSystemHealth = handle('memeriksa sistem', () => this.admin.getSystemHealth());
+  getSecurityInfo = handle('memuat keamanan', () => this.admin.getSecurityInfo());
+  getAdminLogs = handle('memuat log', () => this.admin.getAdminLogs());
 
-  createRank = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const adminId = this.getAdminId(req);
-      const rank = await this.adminService.createRank(req.body, adminId, req);
-      return res.status(201).json(rank);
-    } catch (error) {
-      console.error('Error creating rank:', error);
-      return res.status(500).json({ message: 'Failed to create rank' });
-    }
-  };
+  // Lapsit
+  getAllLapsitReports = handle('memuat lapsit', () => this.admin.getLapsitReports());
+  deleteLapsitReport = handle('menghapus lapsit', (req) => this.admin.deleteLapsitReport(idOf(req), req));
 
-  updateRank = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const adminId = this.getAdminId(req);
-      const rank = await this.adminService.updateRank(parseInt(id), req.body, adminId, req);
-      return res.json(rank);
-    } catch (error) {
-      console.error('Error updating rank:', error);
-      return res.status(500).json({ message: 'Failed to update rank' });
-    }
-  };
-
-  deleteRank = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const adminId = this.getAdminId(req);
-      await this.adminService.deleteRank(parseInt(id), adminId, req);
-      return res.json({ message: 'Rank deleted successfully' });
-    } catch (error) {
-      console.error('Error deleting rank:', error);
-      return res.status(500).json({ message: 'Failed to delete rank' });
-    }
-  };
-
-  // Branches Management
-  getAllBranches = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const branches = await this.adminService.getAllBranches();
-      return res.json(branches);
-    } catch (error) {
-      console.error('Error fetching branches:', error);
-      return res.status(500).json({ message: 'Failed to fetch branches' });
-    }
-  };
-
-  createBranch = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const adminId = this.getAdminId(req);
-      const branch = await this.adminService.createBranch(req.body, adminId, req);
-      return res.status(201).json(branch);
-    } catch (error) {
-      console.error('Error creating branch:', error);
-      return res.status(500).json({ message: 'Failed to create branch' });
-    }
-  };
-
-  updateBranch = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const adminId = this.getAdminId(req);
-      const branch = await this.adminService.updateBranch(parseInt(id), req.body, adminId, req);
-      return res.json(branch);
-    } catch (error) {
-      console.error('Error updating branch:', error);
-      return res.status(500).json({ message: 'Failed to update branch' });
-    }
-  };
-
-  deleteBranch = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const adminId = this.getAdminId(req);
-      await this.adminService.deleteBranch(parseInt(id), adminId, req);
-      return res.json({ message: 'Branch deleted successfully' });
-    } catch (error) {
-      console.error('Error deleting branch:', error);
-      return res.status(500).json({ message: 'Failed to delete branch' });
-    }
-  };
-
-  // Users Management
-  getAllUsers = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const users = await this.adminService.getAllUsers();
-      return res.json(users);
-    } catch (error) {
-      console.error('Error fetching users:', error);
-      return res.status(500).json({ message: 'Failed to fetch users' });
-    }
-  };
-
-  updateUserRole = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const { role } = req.body;
-      const adminId = this.getAdminId(req);
-      const user = await this.adminService.updateUserRole(parseInt(id), role, adminId, req);
-      return res.json(user);
-    } catch (error) {
-      console.error('Error updating user role:', error);
-      return res.status(500).json({ message: 'Failed to update user role' });
-    }
-  };
-
-  updateUserStatus = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const { status } = req.body;
-      const adminId = this.getAdminId(req);
-      const user = await this.adminService.updateUserStatus(parseInt(id), status, adminId, req);
-      return res.json(user);
-    } catch (error) {
-      console.error('Error updating user status:', error);
-      return res.status(500).json({ message: 'Failed to update user status' });
-    }
-  };
-
-  deleteUser = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const adminId = this.getAdminId(req);
-      await this.adminService.deleteUser(parseInt(id), adminId, req);
-      return res.json({ message: 'User deleted successfully' });
-    } catch (error) {
-      console.error('Error deleting user:', error);
-      return res.status(500).json({ message: 'Failed to delete user' });
-    }
-  };
-
-  // Dashboard
-  getDashboardStats = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const stats = await this.adminService.getDashboardStats();
-      return res.json(stats);
-    } catch (error) {
-      console.error('Error fetching dashboard stats:', error);
-      return res.status(500).json({ message: 'Failed to fetch dashboard statistics' });
-    }
-  };
-
-  getSystemHealth = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const health = await this.adminService.getSystemHealth();
-      return res.json(health);
-    } catch (error) {
-      console.error('Error fetching system health:', error);
-      return res.status(500).json({ message: 'Failed to fetch system health' });
-    }
-  };
-
-  getSecurityInfo = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const security = await this.adminService.getSecurityInfo();
-      return res.json(security);
-    } catch (error) {
-      console.error('Error fetching security info:', error);
-      return res.status(500).json({ message: 'Failed to fetch security information' });
-    }
-  };
-
-  // Logs
-  getAdminLogs = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const logs = await this.adminService.getAdminLogs();
-      return res.json(logs);
-    } catch (error) {
-      console.error('Error fetching admin logs:', error);
-      return res.status(500).json({ message: 'Failed to fetch admin activity logs' });
-    }
-  };
-
-  // LAPSIT Management (Admin)
-  getAllLapsitReports = async (req: Request, res: Response): Promise<Response | void> => {
-    try {
-      const reports = await this.adminService.getAllLapsitReports();
-      return res.json(reports);
-    } catch (error) {
-      console.error('Error fetching lapsit reports:', error);
-      return res.status(500).json({ message: 'Failed to fetch lapsit reports' });
-    }
-  };
-
-  deleteLapsitReport = async (req: any, res: Response): Promise<Response | void> => {
-    try {
-      const { id } = req.params;
-      const adminId = this.getAdminId(req);
-      await this.adminService.deleteLapsitReport(parseInt(id), adminId, req);
-      return res.json({ message: 'Lapsit report deleted successfully' });
-    } catch (error) {
-      console.error('Error deleting lapsit report:', error);
-      return res.status(500).json({ message: 'Failed to delete lapsit report' });
-    }
-  };
+  // Excel
+  exportExcel = handle('export Excel', async (req, res) => {
+    const resource = resourceOf(req);
+    sendWorkbook(res, `vcomm-${resource}`, await this.excel.export(resource));
+  });
+  excelTemplate = handle('membuat template', async (req, res) => {
+    const resource = resourceOf(req);
+    sendWorkbook(res, `template-${resource}`, await this.excel.template(resource));
+  });
+  importExcel = handle('import Excel', (req) => {
+    if (!req.file) throw new AdminActionError(400, 'Pilih file .xlsx terlebih dahulu');
+    return this.excel.import(resourceOf(req), req.file.buffer, req);
+  });
 }

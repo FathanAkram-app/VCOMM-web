@@ -1,10 +1,15 @@
+import bcrypt from "bcryptjs";
+import { and, eq, isNull } from "drizzle-orm";
 import { db } from "./db";
-import { militaryBranches, militaryRanks } from "../shared/schema";
+import { ensureSchema } from "./ensure-schema";
+import { militaryBranches, militaryRanks, users } from "../shared/schema";
 
 async function seed() {
   console.log("🌱 Starting database seeding...");
 
   try {
+    await ensureSchema();
+
     // Seed Military Branches
     console.log("📋 Seeding military branches...");
     const branches = await db
@@ -168,11 +173,43 @@ async function seed() {
       .returning();
     console.log(`✅ Inserted ${polriRanks.length} POLRI ranks`);
 
+    await seedDefaultSuperAdmin();
+
     console.log("✨ Database seeding completed successfully!");
   } catch (error) {
     console.error("❌ Error seeding database:", error);
     throw error;
   }
+}
+
+/**
+ * First super admin of a server, so it can be managed without editing the database by hand.
+ * Created only while the server has no super admin at all; change its password after first login.
+ */
+async function seedDefaultSuperAdmin(): Promise<void> {
+  if (process.env.SEED_DEFAULT_ADMIN === "false") return;
+
+  const [existing] = await db.select({ id: users.id }).from(users)
+    .where(and(eq(users.role, "super_admin"), isNull(users.deletedAt)))
+    .limit(1);
+  if (existing) return;
+
+  const nrp = process.env.DEFAULT_ADMIN_NRP?.trim() || "99999999";
+  const [taken] = await db.select({ id: users.id }).from(users).where(eq(users.nrp, nrp)).limit(1);
+  if (taken) {
+    console.warn(`⚠️  No super admin, but NRP ${nrp} is already used; set DEFAULT_ADMIN_NRP to another number`);
+    return;
+  }
+
+  await db.insert(users).values({
+    nrp,
+    callsign: process.env.DEFAULT_ADMIN_CALLSIGN?.trim() || "SUPERADMIN",
+    password: await bcrypt.hash(process.env.DEFAULT_ADMIN_PASSWORD || "admin123!!", 10),
+    fullName: "Super Admin",
+    role: "super_admin",
+    status: "offline",
+  });
+  console.log(`✅ Seeded default super admin (NRP ${nrp}). Change its password after the first login.`);
 }
 
 seed()

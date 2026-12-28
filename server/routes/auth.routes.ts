@@ -3,7 +3,7 @@ import { AuthController } from '../controllers/auth.controller';
 import { validateUpdateStatus, validateChangePassword } from '../validators/auth.validator';
 import { isAuthenticated } from '../auth';
 
-export function createAuthRoutes(authController: AuthController): Router {
+export function createAuthRoutes(authController: AuthController, canResetPassword: any[]): Router {
   const router = Router();
 
   router.post('/update-status', isAuthenticated, validateUpdateStatus, authController.updateStatus);
@@ -14,8 +14,8 @@ export function createAuthRoutes(authController: AuthController): Router {
   router.post('/verify-reset', authController.verifyReset);
   router.post('/reset-password', authController.resetPassword);
 
-  // Admin force-reset (requires auth + admin check handled upstream)
-  router.post('/admin-reset-password', isAuthenticated, authController.adminResetPassword);
+  // Admin force-reset: canResetPassword checks the caller is an admin allowed to manage the target
+  router.post('/admin-reset-password', isAuthenticated, canResetPassword, authController.adminResetPassword);
 
   return router;
 }

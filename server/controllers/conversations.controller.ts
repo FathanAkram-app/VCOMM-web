@@ -60,7 +60,7 @@ export class ConversationsController {
   getConversationById = async (req: AuthRequest, res: Response): Promise<Response | void> => {
     try {
       const conversationId = parseInt(req.params.id);
-      const conversation = await this.conversationsService.getConversationById(conversationId);
+      const conversation = await this.conversationsService.getConversationById(conversationId, req.session!.user!.id);
 
       if (!conversation) {
         return res.status(404).json({ message: 'Conversation not found' });
